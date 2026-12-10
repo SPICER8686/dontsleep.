@@ -222,7 +222,10 @@
         <div id="lobby-room-panel" class="hidden space-y-4">
           <div class="bg-slate-800/80 border border-slate-700 rounded-2xl p-3.5 flex flex-wrap items-center justify-between gap-2">
             <div>
-              <div class="text-[11px] text-slate-400 font-semibold">現在のルーム合言葉</div>
+              <div class="text-[11px] text-slate-400 font-semibold flex items-center gap-2">
+                <span>現在のルーム合言葉</span>
+                <span id="network-status-badge" class="text-[10px] px-2 py-0.5 rounded-full bg-slate-900/90 border border-slate-700 text-amber-300">🟡 オンライン準備中…</span>
+              </div>
               <div class="text-lg font-black text-emerald-400 tracking-wide" id="room-display-code">sakura-3b</div>
             </div>
             <div class="flex items-center gap-2">
@@ -604,8 +607,34 @@
     let peer = null;
     let hostConn = null;
     let guestConns = [];
+    let joinRetryTimer = null;
+
+    function setNetBadge(text, colorClass) {
+      const badge = document.getElementById('network-status-badge');
+      if (!badge) return;
+      badge.textContent = text;
+      badge.className = `text-[10px] px-2 py-0.5 rounded-full bg-slate-900/90 border border-slate-700 ${colorClass}`;
+    }
+
+    function passcodeToRoomId(passcode) {
+      const normalized = (passcode || 'sakura-3b').trim();
+      const bytes = new TextEncoder().encode(normalized);
+      let h1 = 0x811c9dc5;
+      let h2 = 0x9e3779b9;
+      for (let i = 0; i < bytes.length; i++) {
+        h1 ^= bytes[i];
+        h1 = Math.imul(h1, 0x01000193) >>> 0;
+        h2 ^= bytes[i] + ((h2 << 6) >>> 0) + (h2 >>> 2);
+        h2 = h2 >>> 0;
+      }
+      return 'sc3d26-' + h1.toString(36) + '-' + h2.toString(36);
+    }
 
     function cleanupNetwork() {
+      if (joinRetryTimer) {
+        clearInterval(joinRetryTimer);
+        joinRetryTimer = null;
+      }
       if (bc) {
         try { bc.close(); } catch (e) {}
         bc = null;
@@ -639,42 +668,124 @@
 
     function setupChannel(passcode, isHost) {
       cleanupNetwork();
-      const safeCode = passcode.replace(/[^a-zA-Z0-9_-]/g, '_');
+      const roomKey = passcodeToRoomId(passcode);
       try {
-        bc = new BroadcastChannel('sleep_class_3d_' + safeCode);
+        bc = new BroadcastChannel('sleep_class_3d_' + roomKey);
         bc.onmessage = (ev) => handleNetworkMessage(ev.data);
       } catch (e) {}
 
+      setNetBadge('🟡 オンライン接続中…', 'text-amber-300');
+
       if (typeof Peer !== 'undefined') {
         try {
-          const roomPeerId = 'sleepclass3d-room-' + safeCode;
-          peer = isHost ? new Peer(roomPeerId) : new Peer();
+          const roomPeerId = roomKey;
+          const peerOpts = {
+            debug: 0,
+            config: {
+              iceServers: [
+                { urls: 'stun:stun.l.google.com:19302' },
+                { urls: 'stun:stun1.l.google.com:19302' },
+                { urls: 'stun:stun2.l.google.com:19302' },
+                { urls: 'stun:stun.cloudflare.com:3478' }
+              ]
+            }
+          };
+          peer = isHost ? new Peer(roomPeerId, peerOpts) : new Peer(peerOpts);
+          let guestRetryCount = 0;
+
+          const connectToHost = () => {
+            if (!peer || peer.destroyed || isHost) return;
+            if (hostConn) {
+              try { hostConn.close(); } catch (e) {}
+            }
+            hostConn = peer.connect(roomPeerId, { reliable: true });
+            hostConn.on('open', () => {
+              setNetBadge('🟢 オンライン接続済み', 'text-emerald-300');
+              const sendJoin = () => {
+                if (hostConn && hostConn.open && state.mode === 'lobby') {
+                  hostConn.send({ type: 'join_req', id: state.myId, name: state.myName });
+                }
+              };
+              sendJoin();
+              if (joinRetryTimer) clearInterval(joinRetryTimer);
+              let attempts = 0;
+              joinRetryTimer = setInterval(() => {
+                attempts++;
+                if (state.mode !== 'lobby' || attempts >= 5) {
+                  clearInterval(joinRetryTimer);
+                  joinRetryTimer = null;
+                  return;
+                }
+                sendJoin();
+              }, 1000);
+            });
+            hostConn.on('data', data => handleNetworkMessage(data));
+            hostConn.on('close', () => {
+              if (state.mode === 'waiting') {
+                setNetBadge('🔴 ホストと切断されました', 'text-rose-300');
+              }
+            });
+          };
+
           peer.on('open', () => {
-            if (!isHost) {
-              hostConn = peer.connect(roomPeerId);
-              hostConn.on('open', () => {
-                hostConn.send({ type: 'join_req', id: state.myId, name: state.myName });
-              });
-              hostConn.on('data', data => handleNetworkMessage(data));
+            if (isHost) {
+              setNetBadge('🟢 オンライン待機中 (P2P OK)', 'text-emerald-300');
+            } else {
+              connectToHost();
             }
           });
+
           peer.on('connection', conn => {
             if (!isHost) return;
             guestConns.push(conn);
             conn.on('data', data => handleNetworkMessage(data));
+            conn.on('open', () => {
+              syncRoomState();
+            });
             conn.on('close', () => {
               guestConns = guestConns.filter(c => c !== conn);
             });
           });
-          peer.on('error', () => {
-            // PeerJS fallback: BroadcastChannel + local NPCs still work seamlessly
+
+          peer.on('error', err => {
+            const errType = err && err.type ? err.type : 'unknown';
+            if (isHost) {
+              if (errType === 'unavailable-id') {
+                setNetBadge('🔴 合言葉が重複中', 'text-rose-300');
+                const msgEl = document.getElementById('seat-select-msg');
+                if (msgEl) msgEl.textContent = '⚠️ この合言葉は現在オンラインで使用中です。別の合言葉で作成し直してください。';
+              } else {
+                setNetBadge('🟡 ローカルのみ (' + errType + ')', 'text-amber-300');
+              }
+            } else {
+              if (errType === 'peer-unavailable' && guestRetryCount < 3 && state.mode === 'lobby') {
+                guestRetryCount++;
+                const statusEl = document.getElementById('lobby-status-msg');
+                if (statusEl) statusEl.textContent = `ホストを探しています…（再試行 ${guestRetryCount}/3）`;
+                setTimeout(connectToHost, 1500);
+              } else {
+                setNetBadge('🔴 P2P接続エラー', 'text-rose-300');
+                const statusEl = document.getElementById('lobby-status-msg');
+                if (statusEl && state.mode === 'lobby') {
+                  statusEl.textContent = errType === 'peer-unavailable'
+                    ? '❌ ホストが見つかりません。合言葉が正しいか、ホストが先に「ルーム作成」しているか確認してください。'
+                    : `❌ オンライン接続に失敗しました (${errType})。`;
+                }
+              }
+            }
           });
-        } catch (e) {}
+        } catch (e) {
+          setNetBadge('🟡 ローカルのみ', 'text-amber-300');
+        }
+      } else {
+        setNetBadge('🟡 同一ブラウザのみ', 'text-amber-300');
       }
 
       if (!isHost) {
         setTimeout(() => {
-          broadcastMessage({ type: 'join_req', id: state.myId, name: state.myName });
+          if (state.mode === 'lobby') {
+            broadcastMessage({ type: 'join_req', id: state.myId, name: state.myName });
+          }
         }, 120);
       }
     }
@@ -2550,6 +2661,13 @@
 
     window.addEventListener('resize', handleResize);
     window.onload = () => {
+      const codeInput = document.getElementById('input-passcode');
+      if (codeInput && codeInput.value === 'sakura-3b') {
+        const words = ['sakura', 'chime', 'chalk', 'desk', 'midnight', 'sleep'];
+        const w = words[Math.floor(Math.random() * words.length)];
+        const n = Math.floor(1000 + Math.random() * 9000);
+        codeInput.value = `${w}-${n}`;
+      }
       try {
         const savedPts = parseInt(localStorage.getItem('sleep_class_3d_points') || '0', 10);
         if (!isNaN(savedPts)) state.totalPoints = savedPts;
