@@ -1054,6 +1054,19 @@
       }
     }
 
+    function broadcastGameTick() {
+      broadcastMessage({
+        type: 'game_tick',
+        gameMode: state.mode,
+        timeLeft: state.timeLeft,
+        elapsed: state.elapsed,
+        currentLetterIndex: state.currentLetterIndex,
+        blackboardAnswers: state.blackboardAnswers,
+        teacher: state.teacher,
+        students: state.students
+      });
+    }
+
     function handleNetworkMessage(msg) {
       if (!msg || !msg.type) return;
       if (msg._sender === state.myId) return;
@@ -1107,6 +1120,7 @@
           renderParticipantList();
           rebuildStudentMeshes();
         } else if (msg.type === 'game_start') {
+          if (state.mode === 'playing' && state.elapsed < 5) return;
           state.students = msg.students;
           state.difficulty = msg.difficulty;
           state.duration = 180;
@@ -1125,6 +1139,9 @@
           if (typeof msg.currentLetterIndex === 'number') {
             state.currentLetterIndex = msg.currentLetterIndex;
           }
+          if (Array.isArray(msg.blackboardAnswers) && msg.blackboardAnswers.length > 0) {
+            state.blackboardAnswers = msg.blackboardAnswers;
+          }
           // Merge students keeping local smoothness
           msg.students.forEach(remote => {
             const local = state.students.find(s => s.id === remote.id);
@@ -1134,6 +1151,12 @@
               state.students.push(remote);
             }
           });
+          // Auto-enter game if guest missed the initial game_start packet
+          if ((state.mode === 'waiting' || state.mode === 'lobby') &&
+              (msg.gameMode === 'playing' || msg.gameMode === 'interrogation' || msg.gameMode === 'checking')) {
+            startGameClient();
+            if (msg.gameMode === 'checking') enterCheckingMode();
+          }
         } else if (msg.type === 'event_log') {
           pushEventFeed(msg.text, msg.kind);
           if (msg.kind === 'kill') sound.playKill();
@@ -1849,13 +1872,19 @@
         killTimer: 0, stepTimer: 0
       };
 
-      broadcastMessage({
+      const startPayload = {
         type: 'game_start',
         students: state.students,
         difficulty: state.difficulty,
         duration: 180,
         blackboardAnswers: state.blackboardAnswers
-      });
+      };
+      broadcastMessage(startPayload);
+      setTimeout(() => {
+        if (state.isHost && state.mode === 'playing') {
+          broadcastMessage(startPayload);
+        }
+      }, 700);
       startGameClient();
     });
 
@@ -2269,7 +2298,7 @@
           netSyncAccum += dt;
           if (netSyncAccum >= 0.066) {
             netSyncAccum = 0;
-            broadcastMessage({ type: 'game_tick', timeLeft: state.timeLeft, elapsed: state.elapsed, currentLetterIndex: state.currentLetterIndex, teacher: state.teacher, students: state.students });
+            broadcastGameTick();
           }
         }
         return;
@@ -2301,7 +2330,7 @@
         netSyncAccum += dt;
         if (netSyncAccum >= 0.066) {
           netSyncAccum = 0;
-          broadcastMessage({ type: 'game_tick', timeLeft: state.timeLeft, elapsed: state.elapsed, currentLetterIndex: state.currentLetterIndex, teacher: state.teacher, students: state.students });
+          broadcastGameTick();
         }
         return;
       }
@@ -2317,7 +2346,7 @@
         netSyncAccum += dt;
         if (netSyncAccum >= 0.066) {
           netSyncAccum = 0;
-          broadcastMessage({ type: 'game_tick', timeLeft: state.timeLeft, elapsed: state.elapsed, currentLetterIndex: state.currentLetterIndex, teacher: state.teacher, students: state.students });
+          broadcastGameTick();
         }
         return;
       }
@@ -2363,7 +2392,7 @@
         netSyncAccum += dt;
         if (netSyncAccum >= 0.066) {
           netSyncAccum = 0;
-          broadcastMessage({ type: 'game_tick', timeLeft: state.timeLeft, elapsed: state.elapsed, currentLetterIndex: state.currentLetterIndex, teacher: state.teacher, students: state.students });
+          broadcastGameTick();
         }
         return;
       }
@@ -2618,14 +2647,7 @@
       netSyncAccum += dt;
       if (netSyncAccum >= 0.066) {
         netSyncAccum = 0;
-        broadcastMessage({
-          type: 'game_tick',
-          timeLeft: state.timeLeft,
-          elapsed: state.elapsed,
-          currentLetterIndex: state.currentLetterIndex,
-          teacher: state.teacher,
-          students: state.students
-        });
+        broadcastGameTick();
       }
     }
 
