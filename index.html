@@ -7,7 +7,7 @@
   <script src="https://cdn.tailwindcss.com/3.4.17"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
   <script src="https://unpkg.com/lucide@0.460.0/dist/umd/lucide.min.js"></script>
-  <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+  <script src="https://unpkg.com/mqtt@5.10.1/dist/mqtt.min.js"></script>
   <style>
     @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700;900&family=Noto+Sans+JP:wght@400;700;900&display=swap');
     html, body {
@@ -601,13 +601,19 @@
     };
 
     // =========================================================================
-    // Networking (BroadcastChannel + Optional PeerJS P2P)
+    // Networking (BroadcastChannel + MQTT over WSS Relay for Cross-Device Play)
     // =========================================================================
     let bc = null;
-    let peer = null;
-    let hostConn = null;
-    let guestConns = [];
+    let mqttClient = null;
+    let mqttTopicToHost = '';
+    let mqttTopicToGuests = '';
     let joinRetryTimer = null;
+    let msgSeq = 0;
+    const seenMsgIds = new Set();
+    const MQTT_BROKERS = [
+      'wss://broker.emqx.io:8084/mqtt',
+      'wss://broker.hivemq.com:8884/mqtt'
+    ];
 
     function setNetBadge(text, colorClass) {
       const badge = document.getElementById('network-status-badge');
@@ -639,36 +645,40 @@
         try { bc.close(); } catch (e) {}
         bc = null;
       }
-      if (hostConn) {
-        try { hostConn.close(); } catch (e) {}
-        hostConn = null;
+      if (mqttClient) {
+        try { mqttClient.end(true); } catch (e) {}
+        mqttClient = null;
       }
-      guestConns.forEach(c => { try { c.close(); } catch (e) {} });
-      guestConns = [];
-      if (peer) {
-        try { peer.destroy(); } catch (e) {}
-        peer = null;
-      }
+      mqttTopicToHost = '';
+      mqttTopicToGuests = '';
+      seenMsgIds.clear();
     }
 
     function broadcastMessage(msg) {
+      if (!msg || typeof msg !== 'object') return;
+      const packet = Object.assign({}, msg, {
+        _sender: state.myId,
+        _mid: state.myId + '_' + (++msgSeq)
+      });
       if (bc) {
-        try { bc.postMessage(msg); } catch (e) {}
+        try { bc.postMessage(packet); } catch (e) {}
       }
-      if (state.isHost) {
-        guestConns.forEach(c => {
-          if (c.open) {
-            try { c.send(msg); } catch (e) {}
-          }
-        });
-      } else if (hostConn && hostConn.open) {
-        try { hostConn.send(msg); } catch (e) {}
+      if (mqttClient && mqttClient.connected) {
+        const targetTopic = state.isHost ? mqttTopicToGuests : mqttTopicToHost;
+        if (targetTopic) {
+          try {
+            mqttClient.publish(targetTopic, JSON.stringify(packet), { qos: 0, retain: false });
+          } catch (e) {}
+        }
       }
     }
 
     function setupChannel(passcode, isHost) {
       cleanupNetwork();
       const roomKey = passcodeToRoomId(passcode);
+      mqttTopicToHost = `sleepclass3d/v1/${roomKey}/to_host`;
+      mqttTopicToGuests = `sleepclass3d/v1/${roomKey}/to_guests`;
+
       try {
         bc = new BroadcastChannel('sleep_class_3d_' + roomKey);
         bc.onmessage = (ev) => handleNetworkMessage(ev.data);
@@ -676,107 +686,108 @@
 
       setNetBadge('🟡 オンライン接続中…', 'text-amber-300');
 
-      if (typeof Peer !== 'undefined') {
-        try {
-          const roomPeerId = roomKey;
-          const peerOpts = {
-            debug: 0,
-            config: {
-              iceServers: [
-                { urls: 'stun:stun.l.google.com:19302' },
-                { urls: 'stun:stun1.l.google.com:19302' },
-                { urls: 'stun:stun2.l.google.com:19302' },
-                { urls: 'stun:stun.cloudflare.com:3478' }
-              ]
+      const startGuestJoinLoop = () => {
+        if (isHost) return;
+        const sendJoin = () => {
+          if (state.mode === 'lobby') {
+            broadcastMessage({ type: 'join_req', id: state.myId, name: state.myName });
+          } else if (joinRetryTimer) {
+            clearInterval(joinRetryTimer);
+            joinRetryTimer = null;
+          }
+        };
+        sendJoin();
+        if (joinRetryTimer) clearInterval(joinRetryTimer);
+        let attempts = 0;
+        joinRetryTimer = setInterval(() => {
+          attempts++;
+          if (state.mode !== 'lobby') {
+            clearInterval(joinRetryTimer);
+            joinRetryTimer = null;
+            return;
+          }
+          sendJoin();
+          if (attempts === 4) {
+            const statusEl = document.getElementById('lobby-status-msg');
+            if (statusEl) {
+              statusEl.textContent = 'ホストからの応答待ち…（ホストが同じ合言葉で「ルーム作成」しているか確認してください）';
             }
-          };
-          peer = isHost ? new Peer(roomPeerId, peerOpts) : new Peer(peerOpts);
-          let guestRetryCount = 0;
+          }
+        }, 1200);
+      };
 
-          const connectToHost = () => {
-            if (!peer || peer.destroyed || isHost) return;
-            if (hostConn) {
-              try { hostConn.close(); } catch (e) {}
+      if (typeof mqtt !== 'undefined') {
+        let brokerIdx = 0;
+        const connectBroker = (idx) => {
+          if (idx >= MQTT_BROKERS.length) {
+            setNetBadge('🟡 ローカルのみ (通信不可)', 'text-amber-300');
+            if (!isHost && state.mode === 'lobby') {
+              const statusEl = document.getElementById('lobby-status-msg');
+              if (statusEl) statusEl.textContent = '⚠️ オンラインサーバーに接続できませんでした（同一ブラウザ内のみ接続可）。';
             }
-            hostConn = peer.connect(roomPeerId, { reliable: true });
-            hostConn.on('open', () => {
-              setNetBadge('🟢 オンライン接続済み', 'text-emerald-300');
-              const sendJoin = () => {
-                if (hostConn && hostConn.open && state.mode === 'lobby') {
-                  hostConn.send({ type: 'join_req', id: state.myId, name: state.myName });
-                }
-              };
-              sendJoin();
-              if (joinRetryTimer) clearInterval(joinRetryTimer);
-              let attempts = 0;
-              joinRetryTimer = setInterval(() => {
-                attempts++;
-                if (state.mode !== 'lobby' || attempts >= 5) {
-                  clearInterval(joinRetryTimer);
-                  joinRetryTimer = null;
-                  return;
-                }
-                sendJoin();
-              }, 1000);
-            });
-            hostConn.on('data', data => handleNetworkMessage(data));
-            hostConn.on('close', () => {
-              if (state.mode === 'waiting') {
-                setNetBadge('🔴 ホストと切断されました', 'text-rose-300');
-              }
-            });
-          };
+            return;
+          }
+          const brokerUrl = MQTT_BROKERS[idx];
+          const clientId = 'sc3d_' + state.myId + '_' + Math.random().toString(36).slice(2, 6);
+          let connectedOnce = false;
+          let switched = false;
 
-          peer.on('open', () => {
-            if (isHost) {
-              setNetBadge('🟢 オンライン待機中 (P2P OK)', 'text-emerald-300');
-            } else {
-              connectToHost();
+          try {
+            mqttClient = mqtt.connect(brokerUrl, {
+              clientId,
+              clean: true,
+              connectTimeout: 5500,
+              reconnectPeriod: 3000,
+              keepalive: 30
+            });
+          } catch (e) {
+            connectBroker(idx + 1);
+            return;
+          }
+
+          const fallbackTimer = setTimeout(() => {
+            if (!connectedOnce && !switched) {
+              switched = true;
+              try { mqttClient.end(true); } catch (e) {}
+              connectBroker(idx + 1);
             }
-          });
+          }, 6000);
 
-          peer.on('connection', conn => {
-            if (!isHost) return;
-            guestConns.push(conn);
-            conn.on('data', data => handleNetworkMessage(data));
-            conn.on('open', () => {
-              syncRoomState();
-            });
-            conn.on('close', () => {
-              guestConns = guestConns.filter(c => c !== conn);
-            });
-          });
-
-          peer.on('error', err => {
-            const errType = err && err.type ? err.type : 'unknown';
-            if (isHost) {
-              if (errType === 'unavailable-id') {
-                setNetBadge('🔴 合言葉が重複中', 'text-rose-300');
-                const msgEl = document.getElementById('seat-select-msg');
-                if (msgEl) msgEl.textContent = '⚠️ この合言葉は現在オンラインで使用中です。別の合言葉で作成し直してください。';
-              } else {
-                setNetBadge('🟡 ローカルのみ (' + errType + ')', 'text-amber-300');
-              }
-            } else {
-              if (errType === 'peer-unavailable' && guestRetryCount < 3 && state.mode === 'lobby') {
-                guestRetryCount++;
-                const statusEl = document.getElementById('lobby-status-msg');
-                if (statusEl) statusEl.textContent = `ホストを探しています…（再試行 ${guestRetryCount}/3）`;
-                setTimeout(connectToHost, 1500);
-              } else {
-                setNetBadge('🔴 P2P接続エラー', 'text-rose-300');
-                const statusEl = document.getElementById('lobby-status-msg');
-                if (statusEl && state.mode === 'lobby') {
-                  statusEl.textContent = errType === 'peer-unavailable'
-                    ? '❌ ホストが見つかりません。合言葉が正しいか、ホストが先に「ルーム作成」しているか確認してください。'
-                    : `❌ オンライン接続に失敗しました (${errType})。`;
+          mqttClient.on('connect', () => {
+            connectedOnce = true;
+            clearTimeout(fallbackTimer);
+            const subTopic = isHost ? mqttTopicToHost : mqttTopicToGuests;
+            mqttClient.subscribe(subTopic, { qos: 0 }, (err) => {
+              if (!err) {
+                setNetBadge('🟢 オンライン接続済み (別端末OK)', 'text-emerald-300');
+                if (!isHost) {
+                  const statusEl = document.getElementById('lobby-status-msg');
+                  if (statusEl && state.mode === 'lobby') {
+                    statusEl.textContent = `「${passcode}」のホストを探しています…`;
+                  }
+                  startGuestJoinLoop();
                 }
               }
+            });
+          });
+
+          mqttClient.on('message', (topic, payload) => {
+            try {
+              const msg = JSON.parse(payload.toString());
+              handleNetworkMessage(msg);
+            } catch (e) {}
+          });
+
+          mqttClient.on('error', () => {
+            if (!connectedOnce && !switched) {
+              switched = true;
+              clearTimeout(fallbackTimer);
+              try { mqttClient.end(true); } catch (e) {}
+              connectBroker(idx + 1);
             }
           });
-        } catch (e) {
-          setNetBadge('🟡 ローカルのみ', 'text-amber-300');
-        }
+        };
+        connectBroker(brokerIdx);
       } else {
         setNetBadge('🟡 同一ブラウザのみ', 'text-amber-300');
       }
@@ -792,6 +803,15 @@
 
     function handleNetworkMessage(msg) {
       if (!msg || !msg.type) return;
+      if (msg._sender === state.myId) return;
+      if (msg._mid) {
+        if (seenMsgIds.has(msg._mid)) return;
+        seenMsgIds.add(msg._mid);
+        if (seenMsgIds.size > 300) {
+          const oldest = seenMsgIds.values().next().value;
+          seenMsgIds.delete(oldest);
+        }
+      }
       if (state.isHost) {
         if (msg.type === 'join_req') {
           addStudentToRoom(msg.id, msg.name, false);
