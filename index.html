@@ -601,19 +601,56 @@
     };
 
     // =========================================================================
-    // Networking (BroadcastChannel + MQTT over WSS Relay for Cross-Device Play)
+    // Networking (4-Layer: BroadcastChannel + Port-443 ntfy.sh Relay + WebRTC DataChannel + MQTT)
     // =========================================================================
     let bc = null;
     let mqttClient = null;
     let mqttTopicToHost = '';
     let mqttTopicToGuests = '';
+    let ntfyPollTimer = null;
+    let ntfyOnline = false;
+    let ntfySince = '';
+    let ntfyTopicToHost = '';
+    let ntfyTopicToGuests = '';
+    let ntfyLastTickSent = 0;
+    let rtcPeers = new Map(); // peerId -> { pc, dc, remoteIceQueue }
     let joinRetryTimer = null;
     let msgSeq = 0;
+    let netSessionStart = 0;
     const seenMsgIds = new Set();
     const MQTT_BROKERS = [
       'wss://broker.emqx.io:8084/mqtt',
-      'wss://broker.hivemq.com:8884/mqtt'
+      'wss://broker.hivemq.com:8884/mqtt',
+      'wss://test.mosquitto.org:8081/mqtt'
     ];
+    const RTC_CONFIG = {
+      iceServers: [
+        { urls: 'stun:stun.l.google.com:19302' },
+        { urls: 'stun:stun1.l.google.com:19302' },
+        { urls: 'stun:stun.cloudflare.com:3478' }
+      ]
+    };
+
+    function getActiveTransports() {
+      const active = [];
+      let rtcOpen = false;
+      rtcPeers.forEach(entry => {
+        if (entry.dc && entry.dc.readyState === 'open') rtcOpen = true;
+      });
+      if (rtcOpen) active.push('WebRTC');
+      if (mqttClient && mqttClient.connected) active.push('MQTT');
+      if (ntfyOnline) active.push('HTTPS443');
+      return active;
+    }
+
+    function refreshNetBadge() {
+      const active = getActiveTransports();
+      if (active.length > 0) {
+        setNetBadge(`🟢 オンラインOK (${active.join('+')})`, 'text-emerald-300');
+      } else {
+        setNetBadge('🟡 オンライン接続中…', 'text-amber-300');
+      }
+    }
 
     function setNetBadge(text, colorClass) {
       const badge = document.getElementById('network-status-badge');
@@ -633,7 +670,7 @@
         h2 ^= bytes[i] + ((h2 << 6) >>> 0) + (h2 >>> 2);
         h2 = h2 >>> 0;
       }
-      return 'sc3d26-' + h1.toString(36) + '-' + h2.toString(36);
+      return 'sc3d26_' + h1.toString(36) + '_' + h2.toString(36);
     }
 
     function cleanupNetwork() {
@@ -645,40 +682,211 @@
         try { bc.close(); } catch (e) {}
         bc = null;
       }
+      if (ntfyPollTimer) {
+        clearInterval(ntfyPollTimer);
+        ntfyPollTimer = null;
+      }
+      ntfyOnline = false;
+      ntfySince = '';
       if (mqttClient) {
         try { mqttClient.end(true); } catch (e) {}
         mqttClient = null;
       }
+      rtcPeers.forEach(entry => {
+        try { if (entry.dc) entry.dc.close(); } catch (e) {}
+        try { if (entry.pc) entry.pc.close(); } catch (e) {}
+      });
+      rtcPeers.clear();
       mqttTopicToHost = '';
       mqttTopicToGuests = '';
+      ntfyTopicToHost = '';
+      ntfyTopicToGuests = '';
       seenMsgIds.clear();
     }
 
-    function broadcastMessage(msg) {
+    function sendViaNtfy(topic, packet) {
+      if (!topic) return;
+      try {
+        fetch('https://ntfy.sh/' + encodeURIComponent(topic), {
+          method: 'POST',
+          body: JSON.stringify(packet)
+        }).catch(() => {});
+      } catch (e) {}
+    }
+
+    function broadcastMessage(msg, targetPeerId = null) {
       if (!msg || typeof msg !== 'object') return;
       const packet = Object.assign({}, msg, {
         _sender: state.myId,
-        _mid: state.myId + '_' + (++msgSeq)
+        _mid: state.myId + '_' + (++msgSeq),
+        _ts: Date.now()
       });
+      const jsonStr = JSON.stringify(packet);
+      const isHighFreqTick = (msg.type === 'game_tick');
+
+      // 1. BroadcastChannel (same-browser tabs)
       if (bc) {
         try { bc.postMessage(packet); } catch (e) {}
       }
+
+      // 2. WebRTC DataChannel (direct P2P)
+      let sentViaFastChannel = false;
+      if (targetPeerId) {
+        const entry = rtcPeers.get(targetPeerId);
+        if (entry && entry.dc && entry.dc.readyState === 'open') {
+          try { entry.dc.send(jsonStr); sentViaFastChannel = true; } catch (e) {}
+        }
+      } else {
+        rtcPeers.forEach(entry => {
+          if (entry.dc && entry.dc.readyState === 'open') {
+            try { entry.dc.send(jsonStr); sentViaFastChannel = true; } catch (e) {}
+          }
+        });
+      }
+
+      // 3. MQTT over WSS
       if (mqttClient && mqttClient.connected) {
         const targetTopic = state.isHost ? mqttTopicToGuests : mqttTopicToHost;
         if (targetTopic) {
           try {
-            mqttClient.publish(targetTopic, JSON.stringify(packet), { qos: 0, retain: false });
+            mqttClient.publish(targetTopic, jsonStr, { qos: 0, retain: false });
+            sentViaFastChannel = true;
           } catch (e) {}
+        }
+      }
+
+      // 4. Port-443 ntfy.sh Relay (always used for reliable control events; throttled fallback for game_tick)
+      const ntfyTarget = state.isHost ? ntfyTopicToGuests : ntfyTopicToHost;
+      if (ntfyTarget) {
+        if (!isHighFreqTick) {
+          sendViaNtfy(ntfyTarget, packet);
+        } else if (!sentViaFastChannel) {
+          const now = Date.now();
+          if (now - ntfyLastTickSent >= 1100) {
+            ntfyLastTickSent = now;
+            sendViaNtfy(ntfyTarget, packet);
+          }
         }
       }
     }
 
+    function createRtcConnection(remoteId, isInitiator) {
+      if (typeof RTCPeerConnection === 'undefined') return null;
+      let existing = rtcPeers.get(remoteId);
+      if (existing) {
+        try { if (existing.dc) existing.dc.close(); } catch (e) {}
+        try { if (existing.pc) existing.pc.close(); } catch (e) {}
+      }
+      const pc = new RTCPeerConnection(RTC_CONFIG);
+      const entry = { pc, dc: null, remoteIceQueue: [] };
+      rtcPeers.set(remoteId, entry);
+
+      const bindDc = (dc) => {
+        entry.dc = dc;
+        dc.onopen = () => {
+          refreshNetBadge();
+          if (state.isHost && state.mode === 'waiting') syncRoomState();
+        };
+        dc.onclose = () => refreshNetBadge();
+        dc.onmessage = (ev) => {
+          try {
+            handleNetworkMessage(JSON.parse(ev.data));
+          } catch (e) {}
+        };
+      };
+
+      pc.onicecandidate = (ev) => {
+        if (ev.candidate) {
+          broadcastMessage({
+            type: 'rtc_ice',
+            targetId: remoteId,
+            candidate: ev.candidate.toJSON ? ev.candidate.toJSON() : ev.candidate
+          });
+        }
+      };
+
+      if (isInitiator) {
+        const dc = pc.createDataChannel('game', { ordered: true });
+        bindDc(dc);
+        pc.createOffer()
+          .then(offer => pc.setLocalDescription(offer))
+          .then(() => {
+            broadcastMessage({
+              type: 'rtc_offer',
+              targetId: remoteId,
+              sdp: pc.localDescription
+            });
+          })
+          .catch(() => {});
+      } else {
+        pc.ondatachannel = (ev) => bindDc(ev.channel);
+      }
+
+      return entry;
+    }
+
+    function handleRtcSignaling(msg) {
+      if (!msg || !msg.type) return false;
+      if (msg.targetId && msg.targetId !== state.myId) return true;
+      if (msg.type === 'rtc_offer' && state.isHost) {
+        const entry = createRtcConnection(msg._sender, false);
+        if (!entry) return true;
+        entry.pc.setRemoteDescription(new RTCSessionDescription(msg.sdp))
+          .then(() => {
+            while (entry.remoteIceQueue.length > 0) {
+              entry.pc.addIceCandidate(new RTCIceCandidate(entry.remoteIceQueue.shift())).catch(() => {});
+            }
+            return entry.pc.createAnswer();
+          })
+          .then(ans => entry.pc.setLocalDescription(ans))
+          .then(() => {
+            broadcastMessage({
+              type: 'rtc_answer',
+              targetId: msg._sender,
+              sdp: entry.pc.localDescription
+            });
+          })
+          .catch(() => {});
+        return true;
+      }
+      if (msg.type === 'rtc_answer' && !state.isHost) {
+        const entry = rtcPeers.get('host');
+        if (entry && entry.pc && !entry.pc.currentRemoteDescription) {
+          entry.pc.setRemoteDescription(new RTCSessionDescription(msg.sdp))
+            .then(() => {
+              while (entry.remoteIceQueue.length > 0) {
+                entry.pc.addIceCandidate(new RTCIceCandidate(entry.remoteIceQueue.shift())).catch(() => {});
+              }
+            })
+            .catch(() => {});
+        }
+        return true;
+      }
+      if (msg.type === 'rtc_ice') {
+        const key = state.isHost ? msg._sender : 'host';
+        const entry = rtcPeers.get(key);
+        if (entry && entry.pc) {
+          if (entry.pc.remoteDescription) {
+            entry.pc.addIceCandidate(new RTCIceCandidate(msg.candidate)).catch(() => {});
+          } else {
+            entry.remoteIceQueue.push(msg.candidate);
+          }
+        }
+        return true;
+      }
+      return false;
+    }
+
     function setupChannel(passcode, isHost) {
       cleanupNetwork();
+      netSessionStart = Date.now();
       const roomKey = passcodeToRoomId(passcode);
       mqttTopicToHost = `sleepclass3d/v1/${roomKey}/to_host`;
       mqttTopicToGuests = `sleepclass3d/v1/${roomKey}/to_guests`;
+      ntfyTopicToHost = `sc3d26_h_${roomKey}`;
+      ntfyTopicToGuests = `sc3d26_g_${roomKey}`;
 
+      // Layer 1: BroadcastChannel
       try {
         bc = new BroadcastChannel('sleep_class_3d_' + roomKey);
         bc.onmessage = (ev) => handleNetworkMessage(ev.data);
@@ -707,24 +915,76 @@
             return;
           }
           sendJoin();
-          if (attempts === 4) {
+          if (attempts >= 3) {
             const statusEl = document.getElementById('lobby-status-msg');
             if (statusEl) {
               statusEl.textContent = 'ホストからの応答待ち…（ホストが同じ合言葉で「ルーム作成」しているか確認してください）';
             }
           }
-        }, 1200);
+        }, 1500);
       };
 
+      // Layer 2: Port-443 ntfy.sh HTTPS Fetch Polling + POST Relay (works across PC/Mobile & in Canvas)
+      const connectNtfy = () => {
+        const subTopic = isHost ? ntfyTopicToHost : ntfyTopicToGuests;
+        ntfySince = String(Math.floor(Date.now() / 1000) - 3);
+        let inFlight = false;
+
+        const pollOnce = async () => {
+          if (inFlight || !ntfyTopicToHost) return;
+          inFlight = true;
+          try {
+            const url = `https://ntfy.sh/${encodeURIComponent(subTopic)}/json?poll=1&since=${encodeURIComponent(ntfySince)}`;
+            const res = await fetch(url);
+            if (res.ok) {
+              if (!ntfyOnline) {
+                ntfyOnline = true;
+                refreshNetBadge();
+                if (!isHost) {
+                  const statusEl = document.getElementById('lobby-status-msg');
+                  if (statusEl && state.mode === 'lobby') {
+                    statusEl.textContent = `「${passcode}」のホストへ参加リクエスト送信中…`;
+                  }
+                  startGuestJoinLoop();
+                  createRtcConnection('host', true);
+                }
+              }
+              const text = await res.text();
+              if (text) {
+                const lines = text.trim().split('\n');
+                for (const line of lines) {
+                  if (!line) continue;
+                  try {
+                    const wrapper = JSON.parse(line);
+                    if (wrapper && wrapper.id) ntfySince = wrapper.id;
+                    if (wrapper && wrapper.event === 'message' && wrapper.message) {
+                      const msg = JSON.parse(wrapper.message);
+                      handleNetworkMessage(msg);
+                    }
+                  } catch (e) {}
+                }
+              }
+            }
+          } catch (e) {
+            if (ntfyOnline) {
+              ntfyOnline = false;
+              refreshNetBadge();
+            }
+          } finally {
+            inFlight = false;
+          }
+        };
+
+        pollOnce();
+        ntfyPollTimer = setInterval(pollOnce, 900);
+      };
+      connectNtfy();
+
+      // Layer 3: MQTT over WSS (parallel fast relay)
       if (typeof mqtt !== 'undefined') {
-        let brokerIdx = 0;
         const connectBroker = (idx) => {
           if (idx >= MQTT_BROKERS.length) {
-            setNetBadge('🟡 ローカルのみ (通信不可)', 'text-amber-300');
-            if (!isHost && state.mode === 'lobby') {
-              const statusEl = document.getElementById('lobby-status-msg');
-              if (statusEl) statusEl.textContent = '⚠️ オンラインサーバーに接続できませんでした（同一ブラウザ内のみ接続可）。';
-            }
+            refreshNetBadge();
             return;
           }
           const brokerUrl = MQTT_BROKERS[idx];
@@ -736,7 +996,7 @@
             mqttClient = mqtt.connect(brokerUrl, {
               clientId,
               clean: true,
-              connectTimeout: 5500,
+              connectTimeout: 5000,
               reconnectPeriod: 3000,
               keepalive: 30
             });
@@ -751,7 +1011,7 @@
               try { mqttClient.end(true); } catch (e) {}
               connectBroker(idx + 1);
             }
-          }, 6000);
+          }, 5500);
 
           mqttClient.on('connect', () => {
             connectedOnce = true;
@@ -759,13 +1019,9 @@
             const subTopic = isHost ? mqttTopicToHost : mqttTopicToGuests;
             mqttClient.subscribe(subTopic, { qos: 0 }, (err) => {
               if (!err) {
-                setNetBadge('🟢 オンライン接続済み (別端末OK)', 'text-emerald-300');
-                if (!isHost) {
-                  const statusEl = document.getElementById('lobby-status-msg');
-                  if (statusEl && state.mode === 'lobby') {
-                    statusEl.textContent = `「${passcode}」のホストを探しています…`;
-                  }
-                  startGuestJoinLoop();
+                refreshNetBadge();
+                if (!isHost && state.mode === 'lobby') {
+                  broadcastMessage({ type: 'join_req', id: state.myId, name: state.myName });
                 }
               }
             });
@@ -773,8 +1029,7 @@
 
           mqttClient.on('message', (topic, payload) => {
             try {
-              const msg = JSON.parse(payload.toString());
-              handleNetworkMessage(msg);
+              handleNetworkMessage(JSON.parse(payload.toString()));
             } catch (e) {}
           });
 
@@ -787,9 +1042,7 @@
             }
           });
         };
-        connectBroker(brokerIdx);
-      } else {
-        setNetBadge('🟡 同一ブラウザのみ', 'text-amber-300');
+        connectBroker(0);
       }
 
       if (!isHost) {
@@ -804,6 +1057,7 @@
     function handleNetworkMessage(msg) {
       if (!msg || !msg.type) return;
       if (msg._sender === state.myId) return;
+      if (msg._ts && netSessionStart && msg._ts < netSessionStart - 5000) return;
       if (msg._mid) {
         if (seenMsgIds.has(msg._mid)) return;
         seenMsgIds.add(msg._mid);
@@ -812,6 +1066,7 @@
           seenMsgIds.delete(oldest);
         }
       }
+      if (handleRtcSignaling(msg)) return;
       if (state.isHost) {
         if (msg.type === 'join_req') {
           addStudentToRoom(msg.id, msg.name, false);
