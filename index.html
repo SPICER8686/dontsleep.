@@ -170,6 +170,22 @@
       </p>
     </div>
 
+    <!-- Spectator HUD (visible when player dies) -->
+    <div id="spectator-hud" class="pointer-events-none hidden absolute bottom-4 inset-x-0 px-4 z-25 flex flex-col items-center gap-2">
+      <div class="pointer-events-auto bg-slate-900/90 backdrop-blur-md border border-slate-700 rounded-2xl px-4 py-3 shadow-2xl flex flex-wrap items-center justify-center gap-3 max-w-xl w-full">
+        <div class="flex items-center gap-2">
+          <span class="px-2 py-0.5 rounded-full text-[11px] font-black bg-rose-600/90 text-white">💀 死亡・観戦中</span>
+          <span id="spectator-target-name" class="text-sm font-black text-white">---</span>
+          <span id="spectator-target-status" class="text-[11px] font-bold px-2 py-0.5 rounded-full bg-slate-800 text-slate-300">起床中</span>
+        </div>
+        <div class="flex items-center gap-1.5 ml-auto">
+          <button id="btn-spec-prev" class="bg-slate-800 hover:bg-slate-700 border border-slate-600 text-white text-xs font-bold px-3 py-1.5 rounded-xl transition active:scale-95">◀ 前の人</button>
+          <button id="btn-spec-next" class="bg-slate-800 hover:bg-slate-700 border border-slate-600 text-white text-xs font-bold px-3 py-1.5 rounded-xl transition active:scale-95">次の人 ▶</button>
+          <button id="btn-spec-lobby" class="bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold px-3 py-1.5 rounded-xl transition active:scale-95">ロビーへ戻る</button>
+        </div>
+      </div>
+    </div>
+
     <!-- Lobby / Title Modal -->
     <div id="lobby-overlay" class="absolute inset-0 z-30 flex items-center justify-center p-3 sm:p-6 bg-slate-950/35 overflow-y-auto">
       <div class="w-full max-w-2xl max-h-[94vh] overflow-y-auto bg-slate-900/92 backdrop-blur-md border border-slate-700/90 rounded-3xl shadow-2xl p-5 sm:p-7 my-auto">
@@ -181,10 +197,16 @@
             <h1 class="text-2xl sm:text-3xl font-black tracking-tight text-white">授業中に寝るな！</h1>
             <p class="text-xs sm:text-sm text-slate-400 mt-1">先生の視線センサーを避けて居眠りし、眠気100%の「爆睡」を防ぎきれ。</p>
           </div>
-          <button id="btn-gore-toggle" class="bg-slate-800 hover:bg-slate-700 border border-slate-600 rounded-xl px-3 py-2 text-xs font-bold flex items-center gap-1.5 text-rose-300 transition active:scale-95 shrink-0">
-            <i data-lucide="droplets" class="w-4 h-4"></i>
-            <span id="gore-toggle-label">流血表現: ON</span>
-          </button>
+          <div class="flex flex-wrap items-center gap-2 shrink-0">
+            <a href="https://spicer8686.github.io/storage./" target="_blank" rel="noopener noreferrer" class="bg-slate-800 hover:bg-slate-700 border border-slate-600 rounded-xl px-3 py-2 text-xs font-bold flex items-center gap-1.5 text-sky-300 transition active:scale-95 shrink-0">
+              <i data-lucide="gamepad-2" class="w-4 h-4"></i>
+              <span>ほかのゲーム</span>
+            </a>
+            <button id="btn-gore-toggle" class="bg-slate-800 hover:bg-slate-700 border border-slate-600 rounded-xl px-3 py-2 text-xs font-bold flex items-center gap-1.5 text-rose-300 transition active:scale-95 shrink-0">
+              <i data-lucide="droplets" class="w-4 h-4"></i>
+              <span id="gore-toggle-label">流血表現: ON</span>
+            </button>
+          </div>
         </div>
 
         <!-- Step 1: Join or Create Room -->
@@ -574,6 +596,8 @@
       },
       totalPoints: 0,
       cameraMode: 'first', // 'first' | 'third'
+      spectateId: null,
+      leftCurrentRound: false,
       yawOffset: 0,
       pitchOffset: 0,
       isSleepingInput: false,
@@ -1096,6 +1120,12 @@
           if (st && st.alive && !st.isDeepSleep) {
             st.isSleeping = !!msg.isSleeping;
           }
+        } else if (msg.type === 'player_look') {
+          const st = state.students.find(s => s.id === msg.id);
+          if (st && st.alive) {
+            st.yaw = typeof msg.yaw === 'number' ? msg.yaw : 0;
+            st.pitch = typeof msg.pitch === 'number' ? msg.pitch : 0;
+          }
         } else if (msg.type === 'interrogation_done') {
           const st = state.students.find(s => s.id === msg.id);
           if (msg.passed) {
@@ -1113,6 +1143,7 @@
         }
       } else {
         if (msg.type === 'room_sync') {
+          state.leftCurrentRound = false;
           state.students = msg.students;
           state.difficulty = msg.difficulty;
           state.duration = msg.duration;
@@ -1120,6 +1151,7 @@
           renderParticipantList();
           rebuildStudentMeshes();
         } else if (msg.type === 'game_start') {
+          state.leftCurrentRound = false;
           if (state.mode === 'playing' && state.elapsed < 5) return;
           state.students = msg.students;
           state.difficulty = msg.difficulty;
@@ -1151,8 +1183,8 @@
               state.students.push(remote);
             }
           });
-          // Auto-enter game if guest missed the initial game_start packet
-          if ((state.mode === 'waiting' || state.mode === 'lobby') &&
+          // Auto-enter game if guest missed the initial game_start packet (unless they explicitly left this round)
+          if (!state.leftCurrentRound && (state.mode === 'waiting' || state.mode === 'lobby') &&
               (msg.gameMode === 'playing' || msg.gameMode === 'interrogation' || msg.gameMode === 'checking')) {
             startGameClient();
             if (msg.gameMode === 'checking') enterCheckingMode();
@@ -1226,7 +1258,9 @@
         aiTimer: 1 + Math.random() * 3,
         aiTargetSleep: false,
         seenTimer: 0,
-        interrogationCount: 0
+        interrogationCount: 0,
+        yaw: 0,
+        pitch: 0
       });
       return true;
     }
@@ -1862,6 +1896,8 @@
         s.alive = true;
         s.seenTimer = 0;
         s.interrogationCount = 0;
+        s.yaw = 0;
+        s.pitch = 0;
       });
       // Reset teacher outside the door for entrance animation
       state.teacher = {
@@ -1891,8 +1927,11 @@
     function startGameClient() {
       state.mode = 'playing';
       state.isSleepingInput = false;
+      state.spectateId = null;
+      state.leftCurrentRound = false;
       state.yawOffset = 0;
       state.pitchOffset = 0;
+      document.getElementById('spectator-hud').classList.add('hidden');
       elLobbyOverlay.classList.add('hidden');
       elResultOverlay.classList.add('hidden');
       state.notebook = Array(52).fill(null);
@@ -2094,6 +2133,10 @@
     }
 
     function returnToWaitingRoom() {
+      state.leftCurrentRound = true;
+      state.spectateId = null;
+      document.getElementById('spectator-hud').classList.add('hidden');
+      document.getElementById('sleep-vignette').style.opacity = '0';
       elResultOverlay.classList.add('hidden');
       document.getElementById('interrogation-overlay').classList.add('hidden');
       document.getElementById('greeting-banner').classList.add('hidden');
@@ -2109,6 +2152,32 @@
 
     document.getElementById('btn-retry-lobby').addEventListener('click', returnToWaitingRoom);
     document.getElementById('btn-back-lobby').addEventListener('click', returnToWaitingRoom);
+    document.getElementById('btn-spec-lobby').addEventListener('click', returnToWaitingRoom);
+
+    function getSpectateTarget() {
+      const aliveList = state.students.filter(s => s.alive);
+      if (aliveList.length === 0) return null;
+      let target = aliveList.find(s => s.id === state.spectateId);
+      if (!target) {
+        // Prefer another human player first, otherwise any alive student
+        target = aliveList.find(s => !s.isNpc && s.id !== state.myId) || aliveList[0];
+        state.spectateId = target.id;
+      }
+      return target;
+    }
+
+    function cycleSpectateTarget(dir) {
+      const aliveList = state.students.filter(s => s.alive);
+      if (aliveList.length === 0) return;
+      const curIdx = aliveList.findIndex(s => s.id === state.spectateId);
+      const nextIdx = curIdx === -1 ? 0 : (curIdx + dir + aliveList.length) % aliveList.length;
+      state.spectateId = aliveList[nextIdx].id;
+      sound.init();
+      sound.playClick();
+    }
+
+    document.getElementById('btn-spec-prev').addEventListener('click', () => cycleSpectateTarget(-1));
+    document.getElementById('btn-spec-next').addEventListener('click', () => cycleSpectateTarget(1));
 
     document.getElementById('btn-gore-toggle').addEventListener('click', () => {
       sound.init(); sound.playClick();
@@ -2250,6 +2319,11 @@
       lastPtrY = e.clientY;
       state.yawOffset += dx * 0.006;
       state.pitchOffset = Math.max(-0.95, Math.min(0.85, state.pitchOffset - dy * 0.005));
+      const me = state.students.find(s => s.id === state.myId);
+      if (me && me.alive) {
+        me.yaw = state.yawOffset;
+        me.pitch = state.pitchOffset;
+      }
     });
     window.addEventListener('pointerup', () => { isDragging = false; });
 
@@ -2730,32 +2804,76 @@
     let lastTime = performance.now();
     let animFrameId = null;
 
+    let lastLookSyncTime = 0;
     function updateHUD() {
       const t = state.teacher;
       const me = state.students.find(s => s.id === state.myId);
+      const specHud = document.getElementById('spectator-hud');
       if (me) {
-        const pct = Math.round(me.drowsiness);
-        document.getElementById('drowsiness-bar').style.width = `${pct}%`;
+        const isSpectating = !me.alive && (state.mode === 'playing' || state.mode === 'interrogation');
+        const activeSubject = isSpectating ? getSpectateTarget() : me;
+
+        if (isSpectating) {
+          elGameHudBottom.classList.add('hidden');
+          document.getElementById('notebook-hud').classList.add('hidden');
+          document.getElementById('notebook-sheet').classList.add('hidden');
+          specHud.classList.remove('hidden');
+          if (activeSubject) {
+            document.getElementById('spectator-target-name').textContent =
+              `${activeSubject.name}${activeSubject.isNpc ? ' (NPC)' : ''}`;
+            const statusEl = document.getElementById('spectator-target-status');
+            if (activeSubject.isDeepSleep) {
+              statusEl.textContent = '💤 爆睡中';
+              statusEl.className = 'text-[11px] font-bold px-2 py-0.5 rounded-full bg-rose-900/80 text-rose-200';
+            } else if (activeSubject.isSleeping) {
+              statusEl.textContent = '😴 睡眠中';
+              statusEl.className = 'text-[11px] font-bold px-2 py-0.5 rounded-full bg-indigo-900/80 text-indigo-200';
+            } else {
+              statusEl.textContent = '👀 起床中';
+              statusEl.className = 'text-[11px] font-bold px-2 py-0.5 rounded-full bg-emerald-900/70 text-emerald-200';
+            }
+          }
+        } else {
+          specHud.classList.add('hidden');
+        }
 
         const vigSleep = document.getElementById('sleep-vignette');
         const vigDanger = document.getElementById('danger-vignette');
 
-        if (me.isDeepSleep || me.isSleeping) {
-          vigSleep.style.opacity = '1';
+        if (activeSubject) {
+          const pct = Math.round(activeSubject.drowsiness);
+          document.getElementById('drowsiness-bar').style.width = `${pct}%`;
+
+          // Blackout screen when the active player (or spectated target!) is sleeping
+          if (activeSubject.isDeepSleep || activeSubject.isSleeping) {
+            vigSleep.style.opacity = '1';
+          } else {
+            vigSleep.style.opacity = '0';
+          }
+
+          const targetSeat = SEAT_POSITIONS[activeSubject.seatIndex];
+          const distToSub = targetSeat ? Math.hypot(targetSeat.x - t.x, targetSeat.z - t.z) : 99;
+          const nearSub = (t.state === 'chasing' || t.state === 'feint') && distToSub < 3.2;
+          vigDanger.style.opacity = nearSub ? '0.65' : (t.state === 'scanning' && activeSubject.isSleeping ? '0.4' : '0');
+
+          if (activeSubject.isSleeping && state.mode === 'playing') {
+            sound.snoreTimer -= 0.016;
+            if (sound.snoreTimer <= 0) {
+              sound.snoreTimer = 1.6;
+              sound.playSnore();
+            }
+          }
         } else {
           vigSleep.style.opacity = '0';
+          vigDanger.style.opacity = '0';
         }
 
-        const mySeat = SEAT_POSITIONS[me.seatIndex];
-        const distToMe = mySeat ? Math.hypot(mySeat.x - t.x, mySeat.z - t.z) : 99;
-        const nearMe = (t.state === 'chasing' || t.state === 'feint') && distToMe < 3.2;
-        vigDanger.style.opacity = nearMe ? '0.65' : (t.state === 'scanning' && me.isSleeping ? '0.4' : '0');
-
-        if (me.isSleeping && state.mode === 'playing') {
-          sound.snoreTimer -= 0.016;
-          if (sound.snoreTimer <= 0) {
-            sound.snoreTimer = 1.6;
-            sound.playSnore();
+        // Sync guest look direction periodically while alive
+        if (me.alive && !state.isHost && state.mode === 'playing') {
+          const nowMs = performance.now();
+          if (nowMs - lastLookSyncTime > 180) {
+            lastLookSyncTime = nowMs;
+            broadcastMessage({ type: 'player_look', id: state.myId, yaw: state.yawOffset, pitch: state.pitchOffset });
           }
         }
       }
@@ -2872,7 +2990,9 @@
             const seat = SEAT_POSITIONS[st.seatIndex];
             if (seat) spawnBloodSplash(seat.x, 1.15, seat.z + 0.15);
             if (st.id === state.myId) {
-              document.getElementById('blood-flash').style.opacity = '1';
+              const bf = document.getElementById('blood-flash');
+              bf.style.opacity = '1';
+              setTimeout(() => { bf.style.opacity = '0'; }, 1100);
             }
           }
           m.torso.visible = false;
@@ -2881,10 +3001,11 @@
           m.skull.visible = true;
         } else {
           m.wasAlive = true;
-          const isMe = st.id === state.myId;
-          m.torso.visible = !isMe;
-          m.headPivot.visible = !isMe;
-          m.label.visible = !isMe;
+          const meObj = state.students.find(s => s.id === state.myId);
+          const isViewingThis = (st.id === state.myId) || (meObj && !meObj.alive && st.id === state.spectateId);
+          m.torso.visible = !isViewingThis;
+          m.headPivot.visible = !isViewingThis;
+          m.label.visible = !isViewingThis;
           m.skull.visible = false;
           // Stand / bow from waist during greeting, or lean forward onto desk when sleeping
           const isGreeting = state.teacher.state === 'greeting';
@@ -2919,22 +3040,27 @@
       // Update Camera
       if (state.mode === 'playing' || state.mode === 'checking' || state.mode === 'interrogation') {
         const me = state.students.find(s => s.id === state.myId);
-        if (me) {
-          const seat = SEAT_POSITIONS[me.seatIndex];
+        const viewTarget = (me && !me.alive && state.mode !== 'checking') ? (getSpectateTarget() || me) : me;
+        if (viewTarget) {
+          const seat = SEAT_POSITIONS[viewTarget.seatIndex] || SEAT_POSITIONS[0];
           const isGreeting = state.teacher.state === 'greeting';
           const gt = state.teacher.greetingTimer || 0;
           const standLift = isGreeting && gt < 2.4 ? 0.38 : 0;
           const bowDrop = isGreeting && gt >= 1.2 && gt < 2.4 ? 0.18 : 0;
-          const sleepDrop = me.isSleeping ? 0.38 : 0;
+          const sleepDrop = viewTarget.isSleeping ? 0.38 : 0;
           const shakeX = state.shakeIntensity > 0 ? (Math.random() - 0.5) * state.shakeIntensity : 0;
           const shakeY = state.shakeIntensity > 0 ? (Math.random() - 0.5) * state.shakeIntensity : 0;
           state.shakeIntensity = Math.max(0, state.shakeIntensity - dt * 1.4);
 
+          const isOwnView = me && viewTarget.id === me.id && me.alive;
+          const viewYaw = isOwnView ? state.yawOffset : (viewTarget.yaw || 0);
+          const viewPitch = isOwnView ? state.pitchOffset : (viewTarget.pitch || 0);
+
           const camY = 1.32 + standLift - bowDrop - sleepDrop;
           camera.position.set(seat.x + shakeX, camY + shakeY, seat.z + 0.14);
-          const lookX = seat.x + Math.sin(state.yawOffset) * 5;
-          const lookY = camY + Math.sin(state.pitchOffset) * 3 - (me.isSleeping ? 0.9 : (isGreeting && gt >= 1.2 && gt < 2.4 ? 1.5 : 0));
-          const lookZ = seat.z - Math.cos(state.yawOffset) * 5;
+          const lookX = seat.x + Math.sin(viewYaw) * 5;
+          const lookY = camY + Math.sin(viewPitch) * 3 - (viewTarget.isSleeping ? 0.9 : (isGreeting && gt >= 1.2 && gt < 2.4 ? 1.5 : 0));
+          const lookZ = seat.z - Math.cos(viewYaw) * 5;
           camera.lookAt(lookX, lookY, lookZ);
         }
       } else {
