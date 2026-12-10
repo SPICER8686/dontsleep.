@@ -236,12 +236,12 @@
             </div>
           </div>
 
-          <!-- Participants & NPC Controls -->
+          <!-- Participants & Seat Selection (3x4 Classroom Grid) -->
           <div>
             <div class="flex flex-wrap items-center justify-between gap-2 mb-2">
               <h2 class="text-sm font-bold text-slate-200 flex items-center gap-1.5">
                 <i data-lucide="armchair" class="w-4 h-4 text-amber-400"></i>
-                <span>出席生徒 (<span id="seat-count-label">1/12</span>)</span>
+                <span>座席表・席を選ぶ (<span id="seat-count-label">1/12</span>)</span>
               </h2>
               <div id="host-npc-controls" class="flex items-center gap-2">
                 <button id="btn-add-npc" class="bg-indigo-600 hover:bg-indigo-500 text-xs font-bold px-3 py-1.5 rounded-xl flex items-center gap-1.5 shadow transition active:scale-95">
@@ -253,7 +253,12 @@
                 </button>
               </div>
             </div>
-            <ul id="participant-list" class="grid grid-cols-2 sm:grid-cols-3 gap-2 max-h-44 overflow-y-auto pr-1"></ul>
+            <div class="text-center text-[11px] font-bold text-emerald-300 bg-emerald-950/60 border border-emerald-700/60 rounded-lg py-1 mb-2 tracking-wider">
+              黒板・教卓（前）
+            </div>
+            <ul id="participant-list" class="grid grid-cols-2 sm:grid-cols-4 gap-2 max-h-60 overflow-y-auto pr-1"></ul>
+            <p class="text-[11px] text-slate-400 mt-1.5">空席やNPCの席をクリックして座れます（オンライン時は早い者勝ち）</p>
+            <p id="seat-select-msg" class="text-[11px] text-amber-300 min-h-[1rem] mt-0.5"></p>
           </div>
 
           <!-- Difficulty & Duration (Host only) -->
@@ -680,6 +685,13 @@
         if (msg.type === 'join_req') {
           addStudentToRoom(msg.id, msg.name, false);
           syncRoomState();
+        } else if (msg.type === 'select_seat') {
+          const ok = assignSeatOnHost(msg.id, msg.seatIndex);
+          if (ok) {
+            syncRoomState();
+          } else {
+            broadcastMessage({ type: 'seat_rejected', targetId: msg.id, seatIndex: msg.seatIndex });
+          }
         } else if (msg.type === 'player_input') {
           const st = state.students.find(s => s.id === msg.id);
           if (st && st.alive && !st.isDeepSleep) {
@@ -752,6 +764,12 @@
           state.mode = 'playing';
         } else if (msg.type === 'start_checking') {
           enterCheckingMode();
+        } else if (msg.type === 'seat_rejected') {
+          if (msg.targetId === state.myId) {
+            const msgEl = document.getElementById('seat-select-msg');
+            if (msgEl) msgEl.textContent = 'その席は他のプレイヤーが先に選びました！（早い者勝ち）';
+            sound.playTone(220, 0.1, 'sawtooth', 0.08);
+          }
         } else if (msg.type === 'game_end') {
           endGame(msg.victory, msg.reason);
         }
@@ -776,6 +794,14 @@
       let freeSeat = -1;
       for (let i = 0; i < MAX_SEATS; i++) {
         if (!usedSeats.has(i)) { freeSeat = i; break; }
+      }
+      if (freeSeat === -1 && !isNpc) {
+        // Human players take priority over an NPC if all 12 seats are filled with NPCs
+        const lastNpc = [...state.students].reverse().find(s => s.isNpc);
+        if (lastNpc) {
+          freeSeat = lastNpc.seatIndex;
+          state.students = state.students.filter(s => s.id !== lastNpc.id);
+        }
       }
       if (freeSeat === -1) return false;
       state.students.push({
@@ -1226,25 +1252,90 @@
       }, 4500);
     }
 
+    function assignSeatOnHost(playerId, targetSeatIndex) {
+      if (typeof targetSeatIndex !== 'number' || targetSeatIndex < 0 || targetSeatIndex >= MAX_SEATS) return false;
+      const mover = state.students.find(s => s.id === playerId);
+      if (!mover) return false;
+      if (mover.seatIndex === targetSeatIndex) return true;
+      const occupant = state.students.find(s => s.seatIndex === targetSeatIndex);
+      if (occupant && !occupant.isNpc) {
+        return false;
+      }
+      const oldSeat = mover.seatIndex;
+      if (occupant && occupant.isNpc) {
+        occupant.seatIndex = oldSeat;
+      }
+      mover.seatIndex = targetSeatIndex;
+      return true;
+    }
+
+    function selectSeat(seatIndex) {
+      if (state.mode !== 'waiting') return;
+      sound.init();
+      const me = state.students.find(s => s.id === state.myId);
+      if (!me || me.seatIndex === seatIndex) return;
+      const occupant = state.students.find(s => s.seatIndex === seatIndex);
+      const msgEl = document.getElementById('seat-select-msg');
+      if (occupant && !occupant.isNpc) {
+        if (msgEl) msgEl.textContent = `「${occupant.name}」が先にこの席を選んでいます（早い者勝ち）`;
+        sound.playTone(220, 0.1, 'sawtooth', 0.08);
+        return;
+      }
+      if (state.isHost) {
+        if (assignSeatOnHost(state.myId, seatIndex)) {
+          sound.playTone(620, 0.08, 'sine', 0.09);
+          if (msgEl) msgEl.textContent = `席 ${seatIndex + 1} に移動しました！`;
+          syncRoomState();
+        }
+      } else {
+        sound.playTone(540, 0.06, 'sine', 0.07);
+        if (msgEl) msgEl.textContent = `席 ${seatIndex + 1} をリクエスト中…`;
+        broadcastMessage({ type: 'select_seat', id: state.myId, seatIndex });
+      }
+    }
+
     function renderParticipantList() {
       const list = document.getElementById('participant-list');
       list.innerHTML = '';
       document.getElementById('seat-count-label').textContent = `${state.students.length}/${MAX_SEATS}`;
-      state.students.forEach(st => {
+      const rowLabels = ['前列', '中列', '後列'];
+      for (let i = 0; i < MAX_SEATS; i++) {
+        const st = state.students.find(s => s.seatIndex === i);
         const li = document.createElement('li');
-        const isMe = st.id === state.myId;
-        li.className = `flex items-center justify-between px-3 py-2 rounded-xl border text-xs ${
-          isMe ? 'bg-sky-950/70 border-sky-500/70 text-sky-100' : 'bg-slate-800/80 border-slate-700 text-slate-200'
-        }`;
-        li.innerHTML = `
-          <div class="flex items-center gap-2 truncate">
-            <span class="w-2.5 h-2.5 rounded-full shrink-0" style="background:#${st.color.toString(16).padStart(6,'0')}"></span>
-            <span class="font-bold truncate">${st.name}</span>
-          </div>
-          <span class="text-[10px] px-1.5 py-0.5 rounded bg-slate-900/80 text-slate-400 shrink-0">${st.isNpc ? 'NPC' : (isMe ? 'あなた' : 'プレイヤー')}</span>
-        `;
+        const rowLabel = rowLabels[Math.floor(i / 4)] || '';
+        if (st) {
+          const isMe = st.id === state.myId;
+          const isOtherPlayer = !st.isNpc && !isMe;
+          li.className = `flex flex-col justify-between p-2 rounded-xl border text-xs select-none transition ${
+            isMe
+              ? 'bg-sky-900/70 border-sky-400 text-sky-100 ring-1 ring-sky-400/50 cursor-default'
+              : isOtherPlayer
+                ? 'bg-slate-800/95 border-emerald-500/60 text-slate-200 cursor-not-allowed opacity-90'
+                : 'bg-slate-800/75 hover:bg-indigo-900/50 border-slate-600 hover:border-indigo-400 text-slate-200 cursor-pointer active:scale-95'
+          }`;
+          li.innerHTML = `
+            <div class="flex items-center justify-between gap-1 mb-1">
+              <span class="text-[10px] font-bold text-slate-400">席${i + 1} (${rowLabel})</span>
+              <span class="text-[10px] px-1.5 py-0.5 rounded bg-slate-900/80 ${isMe ? 'text-sky-300 font-bold' : isOtherPlayer ? 'text-emerald-300' : 'text-slate-400'} shrink-0">${st.isNpc ? 'NPC' : (isMe ? 'あなた' : '埋まり')}</span>
+            </div>
+            <div class="flex items-center gap-1.5 truncate">
+              <span class="w-2.5 h-2.5 rounded-full shrink-0" style="background:#${st.color.toString(16).padStart(6,'0')}"></span>
+              <span class="font-bold truncate">${st.name}</span>
+            </div>
+          `;
+        } else {
+          li.className = 'flex flex-col justify-between p-2 rounded-xl border border-dashed border-slate-600 hover:border-sky-400 bg-slate-900/70 hover:bg-sky-950/60 text-slate-400 hover:text-sky-200 text-xs select-none cursor-pointer transition active:scale-95';
+          li.innerHTML = `
+            <div class="flex items-center justify-between gap-1 mb-1">
+              <span class="text-[10px] font-bold">席${i + 1} (${rowLabel})</span>
+              <span class="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-sky-300">空席</span>
+            </div>
+            <div class="text-[11px] font-semibold truncate">クリックで着席</div>
+          `;
+        }
+        li.addEventListener('click', () => selectSeat(i));
         list.appendChild(li);
-      });
+      }
     }
 
     function enterWaitingRoom() {
