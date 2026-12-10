@@ -1,0 +1,2474 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>授業中に寝るな！3Dオンラインサバイバル</title>
+  <script src="https://cdn.tailwindcss.com/3.4.17"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+  <script src="https://unpkg.com/lucide@0.460.0/dist/umd/lucide.min.js"></script>
+  <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+  <style>
+    @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700;900&family=Noto+Sans+JP:wght@400;700;900&display=swap');
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      font-family: 'Noto Sans JP', 'Inter', sans-serif;
+      background-color: #0f172a;
+      color: #f8fafc;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+    ul {
+      padding-left: 0;
+    }
+    li {
+      list-style: none;
+    }
+    #game-container {
+      position: relative;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+    }
+    #three-canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      touch-action: none;
+    }
+    .sleep-vignette {
+      pointer-events: none;
+      position: absolute;
+      inset: 0;
+      background: #000000;
+      opacity: 0;
+      transition: opacity 0.15s ease;
+      z-index: 15;
+    }
+    .danger-vignette {
+      pointer-events: none;
+      position: absolute;
+      inset: 0;
+      background: radial-gradient(circle, rgba(220,38,38,0) 40%, rgba(220,38,38,0.65) 100%);
+      opacity: 0;
+      transition: opacity 0.12s ease;
+    }
+    .blood-flash {
+      pointer-events: none;
+      position: absolute;
+      inset: 0;
+      background: radial-gradient(circle, rgba(220, 38, 38, 0.85) 10%, rgba(127, 29, 29, 0.96) 100%);
+      opacity: 0;
+      transition: opacity 0.12s ease;
+      z-index: 25;
+    }
+    @keyframes pulse-fast {
+      0%, 100% { transform: scale(1); }
+      50% { transform: scale(1.06); }
+    }
+    .animate-pulse-fast {
+      animation: pulse-fast 0.5s infinite;
+    }
+    /* Custom scrollbar for lobby lists */
+    ::-webkit-scrollbar {
+      width: 6px;
+    }
+    ::-webkit-scrollbar-track {
+      background: rgba(15, 23, 42, 0.6);
+    }
+    ::-webkit-scrollbar-thumb {
+      background: rgba(100, 116, 139, 0.7);
+      border-radius: 3px;
+    }
+  </style>
+</head>
+<body>
+  <div id="game-container">
+    <canvas id="three-canvas"></canvas>
+
+    <!-- Visual Overlays -->
+    <div id="sleep-vignette" class="sleep-vignette"></div>
+    <div id="danger-vignette" class="danger-vignette"></div>
+    <div id="blood-flash" class="blood-flash"></div>
+
+    <!-- Top HUD (visible in lobby & game) -->
+    <div class="pointer-events-none absolute top-0 left-0 right-0 p-3 sm:p-4 flex items-start justify-end gap-2 z-20">
+      <!-- Right: Quick Controls -->
+      <div class="pointer-events-auto flex items-center gap-2">
+        <button id="btn-mute" class="bg-slate-900/85 hover:bg-slate-800 backdrop-blur-md border border-slate-700 text-slate-100 rounded-xl p-2 shadow-lg transition active:scale-95" title="音声オン/オフ">
+          <i data-lucide="volume-2" id="icon-sound-on" class="w-4 h-4 text-emerald-400"></i>
+          <i data-lucide="volume-x" id="icon-sound-off" class="w-4 h-4 text-rose-400 hidden"></i>
+        </button>
+        <button id="btn-back-lobby" class="hidden bg-slate-900/85 hover:bg-rose-900/80 backdrop-blur-md border border-slate-700 text-slate-100 rounded-xl px-3 py-2 text-xs font-bold flex items-center gap-1 shadow-lg transition active:scale-95">
+          <i data-lucide="log-out" class="w-4 h-4"></i>
+          <span class="hidden sm:inline">退出</span>
+        </button>
+      </div>
+    </div>
+
+    <!-- Event Feed / Kill Log -->
+    <div id="event-feed" class="pointer-events-none absolute top-24 right-3 sm:right-4 z-20 flex flex-col items-end gap-1.5 max-w-xs"></div>
+
+    <!-- Notebook Memo Panel (visible during active game, bottom-right) -->
+    <div id="notebook-hud" class="pointer-events-none hidden absolute bottom-4 right-3 sm:right-5 z-20 flex flex-col items-end gap-2">
+      <!-- Expandable 26-letter Notebook Sheet -->
+      <div id="notebook-sheet" class="pointer-events-auto hidden bg-amber-50 text-slate-900 border-2 border-amber-300 rounded-2xl p-3 shadow-2xl w-64 sm:w-72">
+        <div class="flex items-center justify-between border-b border-amber-200 pb-1.5 mb-2">
+          <span class="text-xs font-black text-amber-900 flex items-center gap-1">
+            <i data-lucide="book-open" class="w-3.5 h-3.5"></i> ノート一覧 (a〜Z)
+          </span>
+          <span id="notebook-filled-count" class="text-[10px] font-bold text-amber-700">0 / 52</span>
+        </div>
+        <div id="notebook-grid" class="grid grid-cols-5 gap-1 text-[11px] font-bold max-h-40 overflow-y-auto pr-0.5"></div>
+      </div>
+
+      <!-- Quick Memo Bar -->
+      <div class="pointer-events-auto bg-amber-50/95 text-slate-900 border-2 border-amber-300 rounded-2xl p-2.5 shadow-2xl flex flex-col gap-2 w-56 sm:w-64">
+        <div class="flex items-center justify-between gap-1">
+          <div class="flex items-center gap-1">
+            <button id="btn-note-prev" class="w-6 h-6 rounded-lg bg-amber-200/80 hover:bg-amber-300 flex items-center justify-center text-xs font-black" title="前の文字">◀</button>
+            <span id="note-target-display" class="text-sm font-black text-slate-900 px-1.5 min-w-[3.5rem] text-center">a = ?</span>
+            <button id="btn-note-next" class="w-6 h-6 rounded-lg bg-amber-200/80 hover:bg-amber-300 flex items-center justify-center text-xs font-black" title="次の文字">▶</button>
+          </div>
+          <button id="btn-toggle-notebook" class="px-2 py-1 rounded-lg bg-amber-200 hover:bg-amber-300 text-[10px] font-black text-amber-950 flex items-center gap-1">
+            <i data-lucide="notebook-pen" class="w-3 h-3"></i>
+            <span>一覧</span>
+          </button>
+        </div>
+        <div class="grid grid-cols-4 gap-1.5">
+          <button data-note-val="1" class="note-val-btn py-1.5 rounded-xl bg-white hover:bg-sky-100 border border-amber-300 font-black text-sm shadow-sm active:scale-95 transition">1</button>
+          <button data-note-val="2" class="note-val-btn py-1.5 rounded-xl bg-white hover:bg-sky-100 border border-amber-300 font-black text-sm shadow-sm active:scale-95 transition">2</button>
+          <button data-note-val="3" class="note-val-btn py-1.5 rounded-xl bg-white hover:bg-sky-100 border border-amber-300 font-black text-sm shadow-sm active:scale-95 transition">3</button>
+          <button data-note-val="4" class="note-val-btn py-1.5 rounded-xl bg-white hover:bg-sky-100 border border-amber-300 font-black text-sm shadow-sm active:scale-95 transition">4</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Bottom Game Controls (visible during active game) -->
+    <div id="game-hud-bottom" class="pointer-events-none hidden absolute bottom-0 inset-x-0 p-4 z-20 flex flex-col items-center gap-3">
+      <!-- Drowsiness Gauge -->
+      <div class="pointer-events-auto w-full max-w-md flex flex-col items-start gap-1">
+        <span class="text-xs font-bold text-slate-200 drop-shadow px-1">眠気</span>
+        <div class="w-full h-3.5 bg-slate-900/80 backdrop-blur-sm rounded-full overflow-hidden border border-slate-700/80 shadow-lg p-0.5">
+          <div id="drowsiness-bar" class="h-full rounded-full transition-all duration-100 bg-gradient-to-r from-sky-400 via-amber-400 to-rose-600" style="width: 0%;"></div>
+        </div>
+      </div>
+
+      <!-- Sleep Action Button & Hints -->
+      <div class="pointer-events-auto flex items-center gap-3">
+        <button id="btn-sleep-hold" class="px-7 py-3.5 rounded-2xl font-black text-base shadow-2xl border-2 transition transform active:scale-95 flex items-center gap-2.5 bg-indigo-600 hover:bg-indigo-500 border-indigo-400 text-white">
+          <i data-lucide="bed-double" class="w-5 h-5"></i>
+          <span id="btn-sleep-text">長押しで寝る [Space]</span>
+        </button>
+      </div>
+      <p class="text-[11px] text-slate-300/80 bg-slate-950/60 px-3 py-1 rounded-full backdrop-blur-sm">
+        ドラッグで周囲を見渡す / Spaceキーまたはボタン長押しで睡眠
+      </p>
+    </div>
+
+    <!-- Lobby / Title Modal -->
+    <div id="lobby-overlay" class="absolute inset-0 z-30 flex items-center justify-center p-3 sm:p-6 bg-slate-950/35 overflow-y-auto">
+      <div class="w-full max-w-2xl max-h-[94vh] overflow-y-auto bg-slate-900/92 backdrop-blur-md border border-slate-700/90 rounded-3xl shadow-2xl p-5 sm:p-7 my-auto">
+        <div class="flex flex-wrap items-start justify-between gap-3 mb-4">
+          <div>
+            <span class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-rose-500/20 text-rose-300 border border-rose-500/40 mb-2">
+              <i data-lucide="skull" class="w-3.5 h-3.5"></i> 3Dステルス睡眠サバイバル
+            </span>
+            <h1 class="text-2xl sm:text-3xl font-black tracking-tight text-white">授業中に寝るな！</h1>
+            <p class="text-xs sm:text-sm text-slate-400 mt-1">先生の視線センサーを避けて居眠りし、眠気100%の「爆睡」を防ぎきれ。</p>
+          </div>
+          <button id="btn-gore-toggle" class="bg-slate-800 hover:bg-slate-700 border border-slate-600 rounded-xl px-3 py-2 text-xs font-bold flex items-center gap-1.5 text-rose-300 transition active:scale-95 shrink-0">
+            <i data-lucide="droplets" class="w-4 h-4"></i>
+            <span id="gore-toggle-label">流血表現: ON</span>
+          </button>
+        </div>
+
+        <!-- Step 1: Join or Create Room -->
+        <div id="lobby-connect-panel" class="space-y-4">
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label class="block text-xs font-bold text-slate-300 mb-1">プレイヤー名</label>
+              <input id="input-player-name" type="text" maxlength="12" value="生徒A" placeholder="名前を入力" class="w-full bg-slate-800 border border-slate-600 rounded-xl px-3.5 py-2.5 text-sm text-white focus:outline-none focus:border-sky-400" />
+            </div>
+            <div>
+              <label class="block text-xs font-bold text-slate-300 mb-1">合言葉（ルームID）</label>
+              <div class="flex gap-2">
+                <input id="input-passcode" type="text" maxlength="16" value="sakura-3b" placeholder="例: sakura-3b" class="w-full bg-slate-800 border border-slate-600 rounded-xl px-3.5 py-2.5 text-sm text-white focus:outline-none focus:border-sky-400" />
+                <button id="btn-random-code" class="bg-slate-800 hover:bg-slate-700 border border-slate-600 rounded-xl px-3 text-slate-300 text-xs font-bold shrink-0" title="ランダム生成">
+                  <i data-lucide="shuffle" class="w-4 h-4"></i>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+            <button id="btn-create-room" class="w-full py-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 font-bold text-sm text-white shadow-lg flex items-center justify-center gap-2 transition active:scale-95">
+              <i data-lucide="plus-circle" class="w-4 h-4"></i>
+              <span>合言葉でルーム作成 (ホスト)</span>
+            </button>
+            <button id="btn-join-room" class="w-full py-3 rounded-xl bg-sky-600 hover:bg-sky-500 font-bold text-sm text-white shadow-lg flex items-center justify-center gap-2 transition active:scale-95">
+              <i data-lucide="log-in" class="w-4 h-4"></i>
+              <span>合言葉でルーム参加</span>
+            </button>
+          </div>
+          <p id="lobby-status-msg" class="text-xs text-amber-300 min-h-[1rem] text-center"></p>
+        </div>
+
+        <!-- Step 2: Room Waiting Area -->
+        <div id="lobby-room-panel" class="hidden space-y-4">
+          <div class="bg-slate-800/80 border border-slate-700 rounded-2xl p-3.5 flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div class="text-[11px] text-slate-400 font-semibold">現在のルーム合言葉</div>
+              <div class="text-lg font-black text-emerald-400 tracking-wide" id="room-display-code">sakura-3b</div>
+            </div>
+            <div class="flex items-center gap-2">
+              <button id="btn-copy-code" class="bg-slate-700 hover:bg-slate-600 text-xs font-bold px-3 py-2 rounded-xl flex items-center gap-1.5 transition">
+                <i data-lucide="copy" class="w-3.5 h-3.5"></i>
+                <span id="copy-btn-label">合言葉をコピー</span>
+              </button>
+              <button id="btn-leave-waiting" class="bg-slate-700 hover:bg-rose-700 text-xs font-bold px-3 py-2 rounded-xl transition">
+                戻る
+              </button>
+            </div>
+          </div>
+
+          <!-- Participants & NPC Controls -->
+          <div>
+            <div class="flex flex-wrap items-center justify-between gap-2 mb-2">
+              <h2 class="text-sm font-bold text-slate-200 flex items-center gap-1.5">
+                <i data-lucide="armchair" class="w-4 h-4 text-amber-400"></i>
+                <span>出席生徒 (<span id="seat-count-label">1/12</span>)</span>
+              </h2>
+              <div id="host-npc-controls" class="flex items-center gap-2">
+                <button id="btn-add-npc" class="bg-indigo-600 hover:bg-indigo-500 text-xs font-bold px-3 py-1.5 rounded-xl flex items-center gap-1.5 shadow transition active:scale-95">
+                  <i data-lucide="bot" class="w-3.5 h-3.5"></i>
+                  <span>NPCを追加</span>
+                </button>
+                <button id="btn-clear-npc" class="bg-slate-700 hover:bg-slate-600 text-xs font-bold px-2.5 py-1.5 rounded-xl transition">
+                  NPC全削除
+                </button>
+              </div>
+            </div>
+            <ul id="participant-list" class="grid grid-cols-2 sm:grid-cols-3 gap-2 max-h-44 overflow-y-auto pr-1"></ul>
+          </div>
+
+          <!-- Difficulty & Duration (Host only) -->
+          <div id="host-settings-panel" class="grid grid-cols-2 gap-3 bg-slate-800/50 border border-slate-700/70 rounded-2xl p-3">
+            <div>
+              <label class="block text-[11px] font-bold text-slate-400 mb-1">先生の警戒レベル</label>
+              <select id="select-difficulty" class="w-full bg-slate-900 border border-slate-600 rounded-xl px-2.5 py-1.5 text-xs text-white">
+                <option value="easy">やさしい（ゆっくり見回る）</option>
+                <option value="normal" selected>ふつう（標準の授業）</option>
+                <option value="hard">鬼教師（高速スキャン＆眠気増）</option>
+              </select>
+            </div>
+            <div>
+              <label class="block text-[11px] font-bold text-slate-400 mb-1">授業時間</label>
+              <div class="w-full bg-slate-900/80 border border-slate-700 rounded-xl px-3 py-1.5 text-xs font-bold text-amber-300 flex items-center justify-between">
+                <span>3分（固定）</span>
+                <span class="text-[10px] text-slate-400">a〜Z 全52問</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="pt-1">
+            <button id="btn-start-game" class="w-full py-3.5 rounded-2xl bg-gradient-to-r from-rose-600 to-amber-600 hover:from-rose-500 hover:to-amber-500 font-black text-base text-white shadow-xl flex items-center justify-center gap-2 transition active:scale-95">
+              <i data-lucide="play" class="w-5 h-5"></i>
+              <span id="start-btn-text">授業を開始する！</span>
+            </button>
+            <p id="guest-wait-hint" class="hidden text-center text-xs text-sky-300 mt-2">ホストが授業を開始するのを待っています…</p>
+          </div>
+        </div>
+
+        <!-- Rules Summary -->
+        <div class="mt-5 pt-4 border-t border-slate-800 grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] text-slate-400">
+          <div class="bg-slate-800/40 rounded-xl p-2">
+            <div class="font-bold text-slate-200 mb-0.5">1. 眠気をコントロール</div>
+            起きていると眠気が上昇。寝ると減ります。
+          </div>
+          <div class="bg-slate-800/40 rounded-xl p-2">
+            <div class="font-bold text-rose-300 mb-0.5">2. 100%で爆睡！</div>
+            最大まで溜まると強制爆睡で先生にバレます。
+          </div>
+          <div class="bg-slate-800/40 rounded-xl p-2">
+            <div class="font-bold text-amber-300 mb-0.5">3. 赤いセンサー</div>
+            先生の視線（見えないセンサー）に入るとロックオン！
+          </div>
+          <div class="bg-slate-800/40 rounded-xl p-2">
+            <div class="font-bold text-sky-300 mb-0.5">4. オンライン＆NPC</div>
+            別タブやP2Pで合言葉参加、NPC追加も可能。
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Greeting Phase Banner -->
+    <div id="greeting-banner" class="pointer-events-none hidden absolute inset-x-0 top-14 flex justify-center z-30">
+      <div id="greeting-text" class="bg-slate-900/90 border-2 border-amber-400 text-amber-300 px-8 py-2.5 rounded-2xl text-2xl font-black tracking-widest shadow-2xl">起立！</div>
+    </div>
+
+    <!-- Teacher Interrogation Modal (5 rapid questions within 7s, transparent background) -->
+    <div id="interrogation-overlay" class="pointer-events-none hidden absolute inset-0 z-40 flex items-end justify-center pb-8 p-4">
+      <div class="pointer-events-auto w-full max-w-sm bg-slate-900/95 border-2 border-amber-500 rounded-2xl p-4 text-center shadow-2xl">
+        <div class="flex items-center justify-between text-xs font-bold mb-2">
+          <span class="px-2.5 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/40" id="interr-progress">質問 1 / 5</span>
+          <span class="text-rose-400 font-black text-sm" id="interr-timer-text">7.0秒</span>
+        </div>
+        <div class="w-full h-2.5 bg-slate-800 rounded-full overflow-hidden mb-3 border border-slate-700">
+          <div id="interr-timer-bar" class="h-full bg-gradient-to-r from-amber-400 to-rose-600 transition-none" style="width: 100%;"></div>
+        </div>
+        <div class="text-xs text-slate-400 font-semibold mb-1">先生の尋問</div>
+        <div id="interr-question" class="text-lg font-black text-white min-h-[3rem] flex items-center justify-center leading-snug">寝てたな？</div>
+        <div class="grid grid-cols-2 gap-3 mt-3">
+          <button id="btn-interr-left" class="py-2.5 rounded-xl bg-slate-800 border-2 border-slate-600 font-black text-base text-white transition active:scale-95">はい</button>
+          <button id="btn-interr-right" class="py-2.5 rounded-xl bg-slate-800 border-2 border-slate-600 font-black text-base text-white transition active:scale-95">いいえ</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Game Over / Victory Modal -->
+    <div id="result-overlay" class="hidden absolute inset-0 z-40 flex items-center justify-center p-2 bg-slate-950/55">
+      <div class="w-full max-w-xs bg-slate-900/95 backdrop-blur-md border-2 border-slate-700 rounded-2xl p-3 text-center shadow-2xl">
+        <div id="result-icon-wrap" class="w-9 h-9 mx-auto rounded-xl flex items-center justify-center mb-1.5 bg-rose-500/20 text-rose-400 border border-rose-500/40">
+          <i data-lucide="skull" class="w-5 h-5"></i>
+        </div>
+        <h2 id="result-title" class="text-base font-black text-white">ゲームオーバー</h2>
+        <p id="result-desc" class="text-[11px] text-slate-300 mt-0.5 leading-snug">先生に寝ているところを見つかり、消されてしまった…</p>
+
+        <div class="mt-2 bg-slate-800/80 rounded-xl p-2 text-[10px] text-slate-300 space-y-0.5">
+          <div class="flex justify-between">
+            <span>生存時間</span>
+            <span id="result-survival-time" class="font-bold text-white">0秒</span>
+          </div>
+          <div class="flex justify-between">
+            <span>残った生徒</span>
+            <span id="result-survivors" class="font-bold text-emerald-400">0人</span>
+          </div>
+          <div class="flex justify-between">
+            <span>ノートの完成度</span>
+            <span id="result-note-accuracy" class="font-bold text-sky-300">0% (0/52)</span>
+          </div>
+          <div class="flex justify-between border-t border-slate-700 pt-1.5">
+            <span>獲得ポイント (累計)</span>
+            <span id="result-points" class="font-black text-amber-300">+0 pt (計 0 pt)</span>
+          </div>
+        </div>
+
+        <!-- Final Notebook Check -->
+        <div class="mt-2 bg-slate-950/70 border border-slate-700/80 rounded-xl p-1.5 text-left">
+          <div class="text-[9px] font-bold text-amber-300 mb-1 flex items-center justify-between">
+            <span>最後のノート確認</span>
+            <span class="text-[8px] text-slate-400">緑: 正解 / 赤: 誤答</span>
+          </div>
+          <div id="result-notebook-grid" class="grid grid-cols-7 gap-0.5 max-h-16 overflow-y-auto text-[9px] font-bold"></div>
+        </div>
+
+        <div class="mt-2.5 flex gap-2">
+          <button id="btn-retry-lobby" class="w-full py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 font-bold text-xs text-white shadow-lg transition active:scale-95">
+            待機室に戻る
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    // =========================================================================
+    // Audio Synthesizer (Web Audio API)
+    // =========================================================================
+    class SoundManager {
+      constructor() {
+        this.ctx = null;
+        this.muted = false;
+        this.snoreTimer = 0;
+        this.noiseBuf = null;
+      }
+      init() {
+        if (!this.ctx) {
+          const AudioCtx = window.AudioContext || window.webkitAudioContext;
+          if (AudioCtx) {
+            this.ctx = new AudioCtx();
+            this.buildNoiseBuffer();
+          }
+        }
+        if (this.ctx && this.ctx.state === 'suspended') {
+          this.ctx.resume().catch(() => {});
+        }
+      }
+      buildNoiseBuffer() {
+        if (!this.ctx) return;
+        const len = Math.floor(this.ctx.sampleRate * 0.6);
+        const buf = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
+        const data = buf.getChannelData(0);
+        for (let i = 0; i < len; i++) data[i] = Math.random() * 2 - 1;
+        this.noiseBuf = buf;
+      }
+      toggleMute() {
+        this.muted = !this.muted;
+        return this.muted;
+      }
+      playTone(freq, duration, type = 'sine', gainVal = 0.12, slideTo = null) {
+        if (this.muted || !this.ctx) return;
+        try {
+          const now = this.ctx.currentTime;
+          const osc = this.ctx.createOscillator();
+          const gain = this.ctx.createGain();
+          osc.type = type;
+          osc.frequency.setValueAtTime(freq, now);
+          if (slideTo) osc.frequency.exponentialRampToValueAtTime(slideTo, now + duration);
+          gain.gain.setValueAtTime(gainVal, now);
+          gain.gain.exponentialRampToValueAtTime(0.001, now + duration);
+          osc.connect(gain);
+          gain.connect(this.ctx.destination);
+          osc.start(now);
+          osc.stop(now + duration);
+        } catch (e) {}
+      }
+      playNoise(duration = 0.12, filterFreq = 1200, filterType = 'bandpass', gainVal = 0.08) {
+        if (this.muted || !this.ctx || !this.noiseBuf) return;
+        try {
+          const now = this.ctx.currentTime;
+          const src = this.ctx.createBufferSource();
+          src.buffer = this.noiseBuf;
+          const filter = this.ctx.createBiquadFilter();
+          filter.type = filterType;
+          filter.frequency.setValueAtTime(filterFreq, now);
+          const gain = this.ctx.createGain();
+          gain.gain.setValueAtTime(gainVal, now);
+          gain.gain.exponentialRampToValueAtTime(0.001, now + duration);
+          src.connect(filter);
+          filter.connect(gain);
+          gain.connect(this.ctx.destination);
+          src.start(now);
+          src.stop(now + duration);
+        } catch (e) {}
+      }
+      playChime() {
+        // School Westminster Chime (キンコンカンコン)
+        const notes = [
+          [698.46, 0], [880.00, 260], [783.99, 520], [523.25, 780],
+          [698.46, 1180], [783.99, 1440], [880.00, 1700], [698.46, 1960]
+        ];
+        notes.forEach(([f, delay]) => {
+          setTimeout(() => this.playTone(f, 0.45, 'triangle', 0.12), delay);
+        });
+      }
+      playAlert() {
+        // Sound disabled on detection
+      }
+      playKill() {
+        this.playTone(180, 0.55, 'sawtooth', 0.25, 42);
+        this.playTone(95, 0.65, 'square', 0.2, 30);
+        this.playNoise(0.35, 450, 'lowpass', 0.18);
+      }
+      playSnore() {
+        this.playTone(110, 0.35, 'triangle', 0.06, 85);
+      }
+      playStep() {
+        this.playTone(90, 0.06, 'sine', 0.06, 52);
+        this.playNoise(0.04, 380, 'lowpass', 0.04);
+      }
+      playDoorSlide() {
+        this.playNoise(0.28, 520, 'bandpass', 0.09);
+        this.playTone(135, 0.2, 'triangle', 0.05, 95);
+      }
+      playChalk() {
+        this.playNoise(0.08, 2800, 'highpass', 0.045);
+        setTimeout(() => this.playNoise(0.06, 3200, 'highpass', 0.035), 95);
+      }
+      playPencilWrite() {
+        this.playNoise(0.07, 2200, 'bandpass', 0.06);
+        this.playTone(680, 0.04, 'triangle', 0.05, 820);
+      }
+      playPageFlip() {
+        this.playNoise(0.11, 1600, 'bandpass', 0.07);
+      }
+      playSleepStart() {
+        this.playTone(340, 0.22, 'sine', 0.08, 170);
+      }
+      playWakeUp() {
+        this.playTone(260, 0.14, 'sine', 0.08, 520);
+      }
+      playGreetingCue(step) {
+        const freqs = [523.25, 440.0, 392.0];
+        this.playTone(freqs[step] || 440, 0.22, 'triangle', 0.11);
+      }
+      playTick(urgent = false) {
+        this.playTone(urgent ? 1250 : 950, 0.04, 'square', urgent ? 0.07 : 0.04);
+      }
+      playRelief() {
+        this.playTone(523.25, 0.18, 'triangle', 0.1);
+        setTimeout(() => this.playTone(659.25, 0.22, 'triangle', 0.11), 110);
+        setTimeout(() => this.playTone(783.99, 0.35, 'triangle', 0.12), 220);
+      }
+      playClick() {
+        this.playTone(620, 0.04, 'sine', 0.06, 740);
+      }
+    }
+    const sound = new SoundManager();
+
+    // =========================================================================
+    // Constants & Seat Layout (3 rows x 4 columns = 12 seats)
+    // =========================================================================
+    const MAX_SEATS = 12;
+    const ALPHABET = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ'.split('');
+    const SEAT_POSITIONS = [];
+    (function buildSeats() {
+      const cols = [-4.2, -1.4, 1.4, 4.2];
+      const rows = [-1.5, 1.5, 4.5];
+      let idx = 0;
+      for (let r = 0; r < rows.length; r++) {
+        for (let c = 0; c < cols.length; c++) {
+          SEAT_POSITIONS.push({ index: idx++, x: cols[c], z: rows[r], row: r, col: c });
+        }
+      }
+    })();
+
+    const NPC_NAMES = [
+      '佐藤', '鈴木', '高橋', '田中', '渡辺', '伊藤',
+      '山本', '中村', '小林', '加藤', '吉田', '山田'
+    ];
+    const AVATAR_COLORS = [
+      0x38bdf8, 0xa78bfa, 0x34d399, 0xfbbf24, 0xf472b6, 0x60a5fa,
+      0xfb7185, 0x2dd4bf, 0xc084fc, 0xfacc15, 0x4ade80, 0xf87171
+    ];
+
+    // =========================================================================
+    // Game State
+    // =========================================================================
+    const state = {
+      mode: 'lobby', // 'lobby' | 'waiting' | 'playing' | 'ended'
+      isHost: true,
+      myId: 'p_' + Math.random().toString(36).slice(2, 9),
+      myName: '生徒A',
+      passcode: 'sakura-3b',
+      difficulty: 'normal',
+      duration: 180,
+      timeLeft: 180,
+      elapsed: 0,
+      blackboardAnswers: [],
+      currentLetterIndex: 0,
+      notebook: Array(52).fill(null),
+      selectedNoteIndex: 0,
+      autoFollowNote: true,
+      lessonStarted: false,
+      interrogation: {
+        active: false,
+        qIndex: 0,
+        timeLeft: 7.0,
+        questions: [],
+        leftVal: 'はい',
+        rightVal: 'いいえ'
+      },
+      totalPoints: 0,
+      cameraMode: 'first', // 'first' | 'third'
+      yawOffset: 0,
+      pitchOffset: 0,
+      isSleepingInput: false,
+      goreEnabled: true,
+      students: [], // { id, name, isNpc, seatIndex, color, drowsiness, isSleeping, isDeepSleep, alive, aiTimer, aiTargetSleep }
+      teacher: {
+        x: 0,
+        z: -5.6,
+        rotY: 0, // 0 = facing +Z (students), Math.PI = facing -Z (blackboard)
+        state: 'writing', // 'writing' | 'scanning' | 'feint' | 'returning' | 'chasing' | 'killing'
+        stateTimer: 4.0,
+        scanDir: 1,
+        targetStudentId: null,
+        feintSeatIndex: null,
+        feintPauseTimer: 0,
+        doorOpen: 0,
+        greetingTimer: 0,
+        checkQueue: [],
+        checkIndex: 0,
+        checkPause: 0,
+        killTimer: 0,
+        stepTimer: 0
+      },
+      shakeIntensity: 0
+    };
+
+    // =========================================================================
+    // Networking (BroadcastChannel + Optional PeerJS P2P)
+    // =========================================================================
+    let bc = null;
+    let peer = null;
+    let hostConn = null;
+    let guestConns = [];
+
+    function cleanupNetwork() {
+      if (bc) {
+        try { bc.close(); } catch (e) {}
+        bc = null;
+      }
+      if (hostConn) {
+        try { hostConn.close(); } catch (e) {}
+        hostConn = null;
+      }
+      guestConns.forEach(c => { try { c.close(); } catch (e) {} });
+      guestConns = [];
+      if (peer) {
+        try { peer.destroy(); } catch (e) {}
+        peer = null;
+      }
+    }
+
+    function broadcastMessage(msg) {
+      if (bc) {
+        try { bc.postMessage(msg); } catch (e) {}
+      }
+      if (state.isHost) {
+        guestConns.forEach(c => {
+          if (c.open) {
+            try { c.send(msg); } catch (e) {}
+          }
+        });
+      } else if (hostConn && hostConn.open) {
+        try { hostConn.send(msg); } catch (e) {}
+      }
+    }
+
+    function setupChannel(passcode, isHost) {
+      cleanupNetwork();
+      const safeCode = passcode.replace(/[^a-zA-Z0-9_-]/g, '_');
+      try {
+        bc = new BroadcastChannel('sleep_class_3d_' + safeCode);
+        bc.onmessage = (ev) => handleNetworkMessage(ev.data);
+      } catch (e) {}
+
+      if (typeof Peer !== 'undefined') {
+        try {
+          const roomPeerId = 'sleepclass3d-room-' + safeCode;
+          peer = isHost ? new Peer(roomPeerId) : new Peer();
+          peer.on('open', () => {
+            if (!isHost) {
+              hostConn = peer.connect(roomPeerId);
+              hostConn.on('open', () => {
+                hostConn.send({ type: 'join_req', id: state.myId, name: state.myName });
+              });
+              hostConn.on('data', data => handleNetworkMessage(data));
+            }
+          });
+          peer.on('connection', conn => {
+            if (!isHost) return;
+            guestConns.push(conn);
+            conn.on('data', data => handleNetworkMessage(data));
+            conn.on('close', () => {
+              guestConns = guestConns.filter(c => c !== conn);
+            });
+          });
+          peer.on('error', () => {
+            // PeerJS fallback: BroadcastChannel + local NPCs still work seamlessly
+          });
+        } catch (e) {}
+      }
+
+      if (!isHost) {
+        setTimeout(() => {
+          broadcastMessage({ type: 'join_req', id: state.myId, name: state.myName });
+        }, 120);
+      }
+    }
+
+    function handleNetworkMessage(msg) {
+      if (!msg || !msg.type) return;
+      if (state.isHost) {
+        if (msg.type === 'join_req') {
+          addStudentToRoom(msg.id, msg.name, false);
+          syncRoomState();
+        } else if (msg.type === 'player_input') {
+          const st = state.students.find(s => s.id === msg.id);
+          if (st && st.alive && !st.isDeepSleep) {
+            st.isSleeping = !!msg.isSleeping;
+          }
+        } else if (msg.type === 'interrogation_done') {
+          const st = state.students.find(s => s.id === msg.id);
+          if (msg.passed) {
+            state.mode = 'playing';
+            state.teacher.state = 'returning';
+          } else if (st) {
+            st.alive = false;
+            st.isSleeping = false;
+            const logMsg = `${st.name} は尋問で嘘がバレて先生に殺された…！`;
+            pushEventFeed(logMsg, 'kill');
+            broadcastMessage({ type: 'event_log', text: logMsg, kind: 'kill' });
+            state.mode = 'playing';
+            state.teacher.state = 'returning';
+          }
+        }
+      } else {
+        if (msg.type === 'room_sync') {
+          state.students = msg.students;
+          state.difficulty = msg.difficulty;
+          state.duration = msg.duration;
+          if (state.mode === 'lobby') enterWaitingRoom();
+          renderParticipantList();
+          rebuildStudentMeshes();
+        } else if (msg.type === 'game_start') {
+          state.students = msg.students;
+          state.difficulty = msg.difficulty;
+          state.duration = 180;
+          state.timeLeft = 180;
+          state.blackboardAnswers = msg.blackboardAnswers || [];
+          state.currentLetterIndex = 0;
+          state.teacher.state = 'entering';
+          state.teacher.x = 8.6;
+          state.teacher.z = -5.6;
+          state.teacher.doorOpen = 1;
+          startGameClient();
+        } else if (msg.type === 'game_tick') {
+          state.timeLeft = msg.timeLeft;
+          state.elapsed = msg.elapsed;
+          state.teacher = msg.teacher;
+          if (typeof msg.currentLetterIndex === 'number') {
+            state.currentLetterIndex = msg.currentLetterIndex;
+          }
+          // Merge students keeping local smoothness
+          msg.students.forEach(remote => {
+            const local = state.students.find(s => s.id === remote.id);
+            if (local) {
+              Object.assign(local, remote);
+            } else {
+              state.students.push(remote);
+            }
+          });
+        } else if (msg.type === 'event_log') {
+          pushEventFeed(msg.text, msg.kind);
+          if (msg.kind === 'kill') sound.playKill();
+          if (msg.kind === 'detect') sound.playAlert();
+        } else if (msg.type === 'start_interrogation') {
+          state.mode = 'interrogation';
+          state.isSleepingInput = false;
+          document.getElementById('sleep-vignette').style.opacity = '0';
+        } else if (msg.type === 'open_interrogation_modal') {
+          if (msg.targetId === state.myId) {
+            openInterrogationModal();
+          }
+        } else if (msg.type === 'resume_from_interrogation') {
+          state.mode = 'playing';
+        } else if (msg.type === 'start_checking') {
+          enterCheckingMode();
+        } else if (msg.type === 'game_end') {
+          endGame(msg.victory, msg.reason);
+        }
+      }
+    }
+
+    function syncRoomState() {
+      if (!state.isHost) return;
+      broadcastMessage({
+        type: 'room_sync',
+        students: state.students,
+        difficulty: state.difficulty,
+        duration: state.duration
+      });
+      renderParticipantList();
+      rebuildStudentMeshes();
+    }
+
+    function addStudentToRoom(id, name, isNpc) {
+      if (state.students.some(s => s.id === id)) return true;
+      const usedSeats = new Set(state.students.map(s => s.seatIndex));
+      let freeSeat = -1;
+      for (let i = 0; i < MAX_SEATS; i++) {
+        if (!usedSeats.has(i)) { freeSeat = i; break; }
+      }
+      if (freeSeat === -1) return false;
+      state.students.push({
+        id,
+        name,
+        isNpc,
+        seatIndex: freeSeat,
+        color: AVATAR_COLORS[freeSeat % AVATAR_COLORS.length],
+        drowsiness: 10 + (isNpc ? Math.random() * 20 : 0),
+        isSleeping: false,
+        isDeepSleep: false,
+        alive: true,
+        aiTimer: 1 + Math.random() * 3,
+        aiTargetSleep: false,
+        seenTimer: 0,
+        interrogationCount: 0
+      });
+      return true;
+    }
+
+    // =========================================================================
+    // Three.js 3D Scene Setup
+    // =========================================================================
+    const canvas = document.getElementById('three-canvas');
+    const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x0f172a);
+    scene.fog = new THREE.Fog(0x0f172a, 12, 26);
+
+    const camera = new THREE.PerspectiveCamera(85, window.innerWidth / window.innerHeight, 0.1, 50);
+    camera.position.set(0, 3.2, 7.5);
+    camera.lookAt(0, 1.4, -5);
+
+    // Lighting
+    const ambientLight = new THREE.AmbientLight(0xdbeafe, 0.65);
+    scene.add(ambientLight);
+
+    const dirLight = new THREE.DirectionalLight(0xfffbeb, 0.85);
+    dirLight.position.set(-6, 9, 4);
+    dirLight.castShadow = true;
+    dirLight.shadow.mapSize.width = 1024;
+    dirLight.shadow.mapSize.height = 1024;
+    scene.add(dirLight);
+
+    // Classroom Geometry & Dynamic Blackboard
+    const bbCanvas = document.createElement('canvas');
+    bbCanvas.width = 1024;
+    bbCanvas.height = 512;
+    const bbCtx = bbCanvas.getContext('2d');
+    const bbTexture = new THREE.CanvasTexture(bbCanvas);
+    let lastDrawnBoardKey = '';
+    let lastDoorOpenState = 0;
+    let lastGreetingStep = -1;
+    let lastInterrTick = 99;
+
+    function drawBlackboard(mode, letterIdx, val) {
+      const key = `${mode}_${letterIdx}_${val}`;
+      if (key === lastDrawnBoardKey) return;
+      lastDrawnBoardKey = key;
+
+      bbCtx.fillStyle = '#14452f';
+      bbCtx.fillRect(0, 0, 1024, 512);
+      bbCtx.strokeStyle = '#78350f';
+      bbCtx.lineWidth = 24;
+      bbCtx.strokeRect(0, 0, 1024, 512);
+
+      if (mode === 'playing' && letterIdx >= 0 && letterIdx < 52 && val) {
+        const ch = ALPHABET[letterIdx];
+        bbCtx.fillStyle = 'rgba(255,255,255,0.7)';
+        bbCtx.font = 'bold 32px sans-serif';
+        bbCtx.textAlign = 'left';
+        bbCtx.fillText('ノートにメモせよ！', 56, 78);
+
+        bbCtx.textAlign = 'right';
+        bbCtx.fillStyle = '#fde68a';
+        bbCtx.fillText(`${letterIdx + 1} / 52`, 964, 78);
+
+        bbCtx.textAlign = 'center';
+        bbCtx.fillStyle = '#ffffff';
+        bbCtx.font = 'bold 210px monospace';
+        bbCtx.fillText(`${ch} = ${val}`, 512, 345);
+        bbCtx.textAlign = 'left';
+      } else {
+        bbCtx.textAlign = 'left';
+        bbCtx.fillStyle = 'rgba(255,255,255,0.9)';
+        bbCtx.font = 'bold 42px sans-serif';
+        bbCtx.fillText('本日の授業：居眠り厳禁！', 60, 95);
+        bbCtx.font = '28px monospace';
+        bbCtx.fillStyle = 'rgba(255,255,255,0.72)';
+        bbCtx.fillText('黒板に出る a〜z, A〜Z (1〜4) を', 60, 185);
+        bbCtx.fillText('ノートにすべてメモしよう！', 60, 240);
+        bbCtx.fillStyle = '#fca5a5';
+        bbCtx.font = 'bold 34px sans-serif';
+        bbCtx.fillText('※ 寝ている生徒は即座に処罰します', 60, 390);
+      }
+      bbTexture.needsUpdate = true;
+      if (mode === 'playing' && letterIdx >= 0) {
+        sound.playChalk();
+      }
+    }
+
+    function buildClassroom() {
+      // Floor
+      const floorGeo = new THREE.PlaneGeometry(16, 16);
+      const floorMat = new THREE.MeshStandardMaterial({ color: 0x7c5338, roughness: 0.85 });
+      const floor = new THREE.Mesh(floorGeo, floorMat);
+      floor.rotation.x = -Math.PI / 2;
+      floor.receiveShadow = true;
+      scene.add(floor);
+
+      // Walls
+      const wallMat = new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.9 });
+      const frontWall = new THREE.Mesh(new THREE.PlaneGeometry(16, 6), wallMat);
+      frontWall.position.set(0, 3, -7.2);
+      scene.add(frontWall);
+
+      const backWall = new THREE.Mesh(new THREE.PlaneGeometry(16, 6), wallMat);
+      backWall.position.set(0, 3, 7.2);
+      backWall.rotation.y = Math.PI;
+      scene.add(backWall);
+
+      const leftWall = new THREE.Mesh(new THREE.PlaneGeometry(16, 6), wallMat);
+      leftWall.position.set(-7.5, 3, 0);
+      leftWall.rotation.y = Math.PI / 2;
+      scene.add(leftWall);
+
+      const rightWall = new THREE.Mesh(new THREE.PlaneGeometry(16, 6), wallMat);
+      rightWall.position.set(7.5, 3, 0);
+      rightWall.rotation.y = -Math.PI / 2;
+      scene.add(rightWall);
+
+      // Ceiling
+      const ceil = new THREE.Mesh(new THREE.PlaneGeometry(16, 16), new THREE.MeshStandardMaterial({ color: 0xcbd5e1 }));
+      ceil.position.set(0, 5.5, 0);
+      ceil.rotation.x = Math.PI / 2;
+      scene.add(ceil);
+
+      // Classroom Sliding Door on front-right wall
+      const doorFrameMat = new THREE.MeshStandardMaterial({ color: 0x5c3a21 });
+      const doorFrameTop = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.14, 1.4), doorFrameMat);
+      doorFrameTop.position.set(7.42, 2.35, -5.6);
+      scene.add(doorFrameTop);
+
+      const doorOpening = new THREE.Mesh(
+        new THREE.PlaneGeometry(1.25, 2.3),
+        new THREE.MeshBasicMaterial({ color: 0x0f172a })
+      );
+      doorOpening.position.set(7.46, 1.15, -5.6);
+      doorOpening.rotation.y = -Math.PI / 2;
+      scene.add(doorOpening);
+
+      window.classroomDoorPanel = new THREE.Group();
+      const doorBody = new THREE.Mesh(
+        new THREE.BoxGeometry(0.08, 2.3, 1.25),
+        new THREE.MeshStandardMaterial({ color: 0x92623a, roughness: 0.7 })
+      );
+      const doorGlass = new THREE.Mesh(
+        new THREE.BoxGeometry(0.09, 0.85, 0.7),
+        new THREE.MeshBasicMaterial({ color: 0x93c5fd })
+      );
+      doorGlass.position.set(0, 0.45, 0);
+      window.classroomDoorPanel.add(doorBody, doorGlass);
+      window.classroomDoorPanel.position.set(7.4, 1.15, -5.6);
+      scene.add(window.classroomDoorPanel);
+
+      // Windows on left wall
+      const winMat = new THREE.MeshBasicMaterial({ color: 0x7dd3fc });
+      for (let z = -4; z <= 4; z += 4) {
+        const win = new THREE.Mesh(new THREE.PlaneGeometry(2.6, 2.0), winMat);
+        win.position.set(-7.45, 2.8, z);
+        win.rotation.y = Math.PI / 2;
+        scene.add(win);
+      }
+
+      // Blackboard
+      drawBlackboard('lobby', -1, 0);
+      const bb = new THREE.Mesh(
+        new THREE.BoxGeometry(6.8, 2.4, 0.12),
+        new THREE.MeshStandardMaterial({ map: bbTexture })
+      );
+      bb.position.set(0, 2.5, -7.08);
+      scene.add(bb);
+
+      // Teacher podium / desk
+      const podium = new THREE.Mesh(
+        new THREE.BoxGeometry(2.2, 1.0, 0.9),
+        new THREE.MeshStandardMaterial({ color: 0x5c3a21 })
+      );
+      podium.position.set(0, 0.5, -4.6);
+      podium.castShadow = true;
+      podium.receiveShadow = true;
+      scene.add(podium);
+
+      // Student Desks & Chairs
+      window.deskNotebooks = [];
+      const deskMat = new THREE.MeshStandardMaterial({ color: 0xb48458, roughness: 0.7 });
+      const legMat = new THREE.MeshStandardMaterial({ color: 0x475569, metalness: 0.4 });
+      const chairMat = new THREE.MeshStandardMaterial({ color: 0x94633c });
+
+      SEAT_POSITIONS.forEach(seat => {
+        const g = new THREE.Group();
+        g.position.set(seat.x, 0, seat.z);
+
+        // Desk top
+        const top = new THREE.Mesh(new THREE.BoxGeometry(1.15, 0.08, 0.75), deskMat);
+        top.position.set(0, 0.78, -0.35);
+        top.castShadow = true;
+        top.receiveShadow = true;
+        g.add(top);
+
+        // Notebook on desk
+        const nb = new THREE.Mesh(
+          new THREE.BoxGeometry(0.34, 0.02, 0.42),
+          new THREE.MeshStandardMaterial({ color: 0xfef3c7, emissive: 0x000000 })
+        );
+        nb.position.set(0, 0.83, -0.32);
+        nb.rotation.y = 0.05;
+        g.add(nb);
+        window.deskNotebooks.push(nb);
+
+        // Desk legs
+        [[-0.5, -0.68], [0.5, -0.68], [-0.5, -0.04], [0.5, -0.04]].forEach(([lx, lz]) => {
+          const leg = new THREE.Mesh(new THREE.CylinderGeometry(0.03, 0.03, 0.76), legMat);
+          leg.position.set(lx, 0.38, lz);
+          g.add(leg);
+        });
+
+        // Chair seat
+        const cSeat = new THREE.Mesh(new THREE.BoxGeometry(0.65, 0.06, 0.6), chairMat);
+        cSeat.position.set(0, 0.46, 0.25);
+        cSeat.castShadow = true;
+        g.add(cSeat);
+
+        // Chair back
+        const cBack = new THREE.Mesh(new THREE.BoxGeometry(0.65, 0.55, 0.06), chairMat);
+        cBack.position.set(0, 0.76, 0.52);
+        g.add(cBack);
+
+        scene.add(g);
+      });
+    }
+    buildClassroom();
+
+    // =========================================================================
+    // Teacher Mesh & Eye Sensor Cone
+    // =========================================================================
+    const teacherGroup = new THREE.Group();
+    const tBody = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.32, 0.38, 1.25, 12),
+      new THREE.MeshStandardMaterial({ color: 0x1e293b })
+    );
+    tBody.position.y = 0.85;
+    tBody.castShadow = true;
+    teacherGroup.add(tBody);
+
+    const tHeadGroup = new THREE.Group();
+    tHeadGroup.position.set(0, 1.72, 0);
+    const tHead = new THREE.Mesh(
+      new THREE.SphereGeometry(0.28, 16, 16),
+      new THREE.MeshStandardMaterial({ color: 0xfde68a })
+    );
+    tHead.castShadow = true;
+    tHeadGroup.add(tHead);
+
+    // Glowing Eyes
+    const eyeMat = new THREE.MeshBasicMaterial({ color: 0xef4444 });
+    const eyeL = new THREE.Mesh(new THREE.SphereGeometry(0.05, 8, 8), eyeMat);
+    eyeL.position.set(-0.1, 0.04, 0.24);
+    const eyeR = new THREE.Mesh(new THREE.SphereGeometry(0.05, 8, 8), eyeMat);
+    eyeR.position.set(0.1, 0.04, 0.24);
+    tHeadGroup.add(eyeL, eyeR);
+
+    // Eye Sensor Cone (points along +Z from teacher's eyes)
+    const coneLength = 12.5;
+    const coneRadius = 3.2;
+    const coneGeo = new THREE.ConeGeometry(coneRadius, coneLength, 24, 1, true);
+    coneGeo.translate(0, -coneLength / 2, 0);
+    coneGeo.rotateX(-Math.PI / 2);
+    const sensorMat = new THREE.MeshBasicMaterial({
+      color: 0xef4444,
+      transparent: true,
+      opacity: 0.22,
+      side: THREE.DoubleSide,
+      depthWrite: false
+    });
+    const sensorCone = new THREE.Mesh(coneGeo, sensorMat);
+    sensorCone.position.set(0, 0.04, 0.26);
+    tHeadGroup.add(sensorCone);
+
+    // Center Laser Beam line
+    const beamGeo = new THREE.CylinderGeometry(0.025, 0.025, coneLength, 8);
+    beamGeo.translate(0, -coneLength / 2, 0);
+    beamGeo.rotateX(-Math.PI / 2);
+    const beamMat = new THREE.MeshBasicMaterial({ color: 0xff2222, transparent: true, opacity: 0.7 });
+    const beamMesh = new THREE.Mesh(beamGeo, beamMat);
+    beamMesh.position.set(0, 0.04, 0.26);
+    tHeadGroup.add(beamMesh);
+
+    teacherGroup.add(tHeadGroup);
+    scene.add(teacherGroup);
+
+    // =========================================================================
+    // Student Meshes
+    // =========================================================================
+    const studentMeshes = new Map();
+    const bloodParticles = [];
+    const bloodPools = [];
+
+    function clearBloodEffects() {
+      bloodParticles.forEach(p => scene.remove(p.mesh));
+      bloodParticles.length = 0;
+      bloodPools.forEach(p => scene.remove(p));
+      bloodPools.length = 0;
+    }
+
+    function spawnBloodSplash(x, y, z) {
+      if (!state.goreEnabled) return;
+      const dropMat = new THREE.MeshStandardMaterial({ color: 0xb91c1c, roughness: 0.25 });
+      for (let i = 0; i < 32; i++) {
+        const size = 0.04 + Math.random() * 0.07;
+        const mesh = new THREE.Mesh(new THREE.SphereGeometry(size, 6, 6), dropMat);
+        mesh.position.set(x + (Math.random() - 0.5) * 0.25, y, z + (Math.random() - 0.5) * 0.25);
+        scene.add(mesh);
+        const angle = Math.random() * Math.PI * 2;
+        const speed = 1.4 + Math.random() * 3.8;
+        bloodParticles.push({
+          mesh,
+          vx: Math.cos(angle) * speed,
+          vy: 1.5 + Math.random() * 3.8,
+          vz: Math.sin(angle) * speed,
+          stopped: false
+        });
+      }
+      const pool = new THREE.Mesh(
+        new THREE.CircleGeometry(0.65 + Math.random() * 0.35, 16),
+        new THREE.MeshBasicMaterial({ color: 0x991b1b, transparent: true, opacity: 0.88 })
+      );
+      pool.rotation.x = -Math.PI / 2;
+      pool.position.set(x, 0.015, z);
+      scene.add(pool);
+      bloodPools.push(pool);
+    }
+
+    function makeNameSprite(text, bgColor = 'rgba(15,23,42,0.85)') {
+      const c = document.createElement('canvas');
+      c.width = 256;
+      c.height = 64;
+      const ctx = c.getContext('2d');
+      ctx.fillStyle = bgColor;
+      ctx.beginPath();
+      ctx.roundRect(16, 10, 224, 44, 14);
+      ctx.fill();
+      ctx.fillStyle = '#f8fafc';
+      ctx.font = 'bold 26px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(text, 128, 33);
+      const tex = new THREE.CanvasTexture(c);
+      const mat = new THREE.SpriteMaterial({ map: tex, transparent: true });
+      const sp = new THREE.Sprite(mat);
+      sp.scale.set(1.2, 0.3, 1);
+      return sp;
+    }
+
+    function rebuildStudentMeshes() {
+      studentMeshes.forEach(m => scene.remove(m.group));
+      studentMeshes.clear();
+
+      state.students.forEach(st => {
+        const seat = SEAT_POSITIONS[st.seatIndex];
+        if (!seat) return;
+        const group = new THREE.Group();
+        group.position.set(seat.x, 0, seat.z + 0.18);
+
+        const upperBody = new THREE.Group();
+        upperBody.position.set(0, 0.48, 0);
+
+        const torso = new THREE.Mesh(
+          new THREE.CylinderGeometry(0.22, 0.24, 0.65, 10),
+          new THREE.MeshStandardMaterial({ color: st.color })
+        );
+        torso.position.y = 0.30;
+        torso.castShadow = true;
+        upperBody.add(torso);
+
+        const headPivot = new THREE.Group();
+        headPivot.position.set(0, 0.64, 0);
+        const head = new THREE.Mesh(
+          new THREE.SphereGeometry(0.21, 14, 14),
+          new THREE.MeshStandardMaterial({ color: 0xfde68a })
+        );
+        head.position.y = 0.16;
+        head.castShadow = true;
+        headPivot.add(head);
+        upperBody.add(headPivot);
+        group.add(upperBody);
+
+        const label = makeNameSprite(st.name);
+        label.position.set(0, 1.72, 0);
+        group.add(label);
+
+        // Zzz sprite
+        const zzz = makeNameSprite('Zzz...', 'rgba(99,102,241,0.88)');
+        zzz.position.set(0.35, 1.5, -0.2);
+        zzz.visible = false;
+        group.add(zzz);
+
+        // Skull marker when killed
+        const skull = makeNameSprite('💀 消された', 'rgba(185,28,28,0.92)');
+        skull.position.set(0, 1.35, 0);
+        skull.visible = false;
+        group.add(skull);
+
+        scene.add(group);
+        studentMeshes.set(st.id, { group, upperBody, torso, headPivot, zzz, skull, label, wasAlive: st.alive });
+      });
+    }
+
+    // =========================================================================
+    // UI Helpers
+    // =========================================================================
+    const elLobbyOverlay = document.getElementById('lobby-overlay');
+    const elConnectPanel = document.getElementById('lobby-connect-panel');
+    const elRoomPanel = document.getElementById('lobby-room-panel');
+    const elResultOverlay = document.getElementById('result-overlay');
+    const elGameHudBottom = document.getElementById('game-hud-bottom');
+    const elBtnBackLobby = document.getElementById('btn-back-lobby');
+
+    function pushEventFeed(text, kind = 'info') {
+      const feed = document.getElementById('event-feed');
+      const item = document.createElement('div');
+      const colors = {
+        info: 'bg-slate-900/85 border-slate-700 text-slate-200',
+        detect: 'bg-amber-950/90 border-amber-500 text-amber-200',
+        kill: 'bg-rose-950/95 border-rose-500 text-rose-200 font-bold'
+      };
+      item.className = `px-3 py-1.5 rounded-xl border text-xs shadow-lg backdrop-blur-md transition-opacity duration-500 ${colors[kind] || colors.info}`;
+      item.textContent = text;
+      feed.prepend(item);
+      while (feed.children.length > 5) feed.lastChild.remove();
+      setTimeout(() => {
+        item.style.opacity = '0';
+        setTimeout(() => item.remove(), 500);
+      }, 4500);
+    }
+
+    function renderParticipantList() {
+      const list = document.getElementById('participant-list');
+      list.innerHTML = '';
+      document.getElementById('seat-count-label').textContent = `${state.students.length}/${MAX_SEATS}`;
+      state.students.forEach(st => {
+        const li = document.createElement('li');
+        const isMe = st.id === state.myId;
+        li.className = `flex items-center justify-between px-3 py-2 rounded-xl border text-xs ${
+          isMe ? 'bg-sky-950/70 border-sky-500/70 text-sky-100' : 'bg-slate-800/80 border-slate-700 text-slate-200'
+        }`;
+        li.innerHTML = `
+          <div class="flex items-center gap-2 truncate">
+            <span class="w-2.5 h-2.5 rounded-full shrink-0" style="background:#${st.color.toString(16).padStart(6,'0')}"></span>
+            <span class="font-bold truncate">${st.name}</span>
+          </div>
+          <span class="text-[10px] px-1.5 py-0.5 rounded bg-slate-900/80 text-slate-400 shrink-0">${st.isNpc ? 'NPC' : (isMe ? 'あなた' : 'プレイヤー')}</span>
+        `;
+        list.appendChild(li);
+      });
+    }
+
+    function enterWaitingRoom() {
+      state.mode = 'waiting';
+      elConnectPanel.classList.add('hidden');
+      elRoomPanel.classList.remove('hidden');
+      document.getElementById('room-display-code').textContent = state.passcode;
+      document.getElementById('host-npc-controls').classList.toggle('hidden', !state.isHost);
+      document.getElementById('host-settings-panel').classList.toggle('hidden', !state.isHost);
+      document.getElementById('btn-start-game').classList.toggle('hidden', !state.isHost);
+      document.getElementById('guest-wait-hint').classList.toggle('hidden', state.isHost);
+      renderParticipantList();
+      rebuildStudentMeshes();
+    }
+
+    // =========================================================================
+    // Lobby Button Listeners
+    // =========================================================================
+    document.getElementById('btn-random-code').addEventListener('click', () => {
+      sound.init(); sound.playClick();
+      const words = ['sakura', 'chime', 'chalk', 'desk', 'midnight', 'sleep'];
+      const w = words[Math.floor(Math.random() * words.length)];
+      const n = Math.floor(10 + Math.random() * 89);
+      document.getElementById('input-passcode').value = `${w}-${n}`;
+    });
+
+    document.getElementById('btn-create-room').addEventListener('click', () => {
+      sound.init(); sound.playClick();
+      const name = document.getElementById('input-player-name').value.trim() || '生徒A';
+      const code = document.getElementById('input-passcode').value.trim() || 'sakura-3b';
+      state.myName = name;
+      state.passcode = code;
+      state.isHost = true;
+      state.students = [];
+      addStudentToRoom(state.myId, state.myName, false);
+      // Add 2 default NPCs so classroom feels lively immediately
+      addStudentToRoom('npc_1', NPC_NAMES[1], true);
+      addStudentToRoom('npc_2', NPC_NAMES[2], true);
+      setupChannel(code, true);
+      enterWaitingRoom();
+    });
+
+    document.getElementById('btn-join-room').addEventListener('click', () => {
+      sound.init(); sound.playClick();
+      const name = document.getElementById('input-player-name').value.trim() || '生徒B';
+      const code = document.getElementById('input-passcode').value.trim() || 'sakura-3b';
+      state.myName = name;
+      state.passcode = code;
+      state.isHost = false;
+      state.students = [];
+      document.getElementById('lobby-status-msg').textContent = `「${code}」へ接続中…（ホストが同じブラウザまたはP2Pで待機している必要があります）`;
+      setupChannel(code, false);
+    });
+
+    document.getElementById('btn-copy-code').addEventListener('click', () => {
+      const code = state.passcode;
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(code).catch(() => {});
+      } else {
+        const ta = document.createElement('textarea');
+        ta.value = code;
+        document.body.appendChild(ta);
+        ta.select();
+        try { document.execCommand('copy'); } catch (e) {}
+        ta.remove();
+      }
+      const lbl = document.getElementById('copy-btn-label');
+      lbl.textContent = 'コピー完了!';
+      setTimeout(() => { lbl.textContent = '合言葉をコピー'; }, 1500);
+    });
+
+    document.getElementById('btn-leave-waiting').addEventListener('click', () => {
+      cleanupNetwork();
+      state.mode = 'lobby';
+      elRoomPanel.classList.add('hidden');
+      elConnectPanel.classList.remove('hidden');
+      document.getElementById('lobby-status-msg').textContent = '';
+    });
+
+    document.getElementById('btn-add-npc').addEventListener('click', () => {
+      if (!state.isHost) return;
+      const npcIdx = state.students.filter(s => s.isNpc).length;
+      const npcName = NPC_NAMES[(npcIdx + 1) % NPC_NAMES.length] + (npcIdx >= NPC_NAMES.length ? npcIdx : '');
+      const ok = addStudentToRoom('npc_' + Date.now() + '_' + Math.random(), npcName, true);
+      if (ok) {
+        sound.playTone(520, 0.08, 'sine', 0.08);
+        syncRoomState();
+      }
+    });
+
+    document.getElementById('btn-clear-npc').addEventListener('click', () => {
+      if (!state.isHost) return;
+      state.students = state.students.filter(s => !s.isNpc);
+      syncRoomState();
+    });
+
+    document.getElementById('select-difficulty').addEventListener('change', e => {
+      state.difficulty = e.target.value;
+    });
+    document.getElementById('btn-start-game').addEventListener('click', () => {
+      if (!state.isHost) return;
+      sound.init();
+      state.duration = 180;
+      state.difficulty = document.getElementById('select-difficulty').value;
+      state.timeLeft = 180;
+      state.elapsed = 0;
+      state.blackboardAnswers = ALPHABET.map(() => 1 + Math.floor(Math.random() * 4));
+      state.currentLetterIndex = 0;
+
+      // Reset all students
+      state.students.forEach(s => {
+        s.drowsiness = s.isNpc ? 15 + Math.random() * 20 : 10;
+        s.isSleeping = false;
+        s.isDeepSleep = false;
+        s.alive = true;
+        s.seenTimer = 0;
+        s.interrogationCount = 0;
+      });
+      // Reset teacher outside the door for entrance animation
+      state.teacher = {
+        x: 8.6, z: -5.6, rotY: -Math.PI / 2,
+        state: 'entering', stateTimer: 2.0, scanDir: 1,
+        targetStudentId: null, feintSeatIndex: null, feintPauseTimer: 0,
+        doorOpen: 1, greetingTimer: 0, checkQueue: [], checkIndex: 0, checkPause: 0,
+        killTimer: 0, stepTimer: 0
+      };
+
+      broadcastMessage({
+        type: 'game_start',
+        students: state.students,
+        difficulty: state.difficulty,
+        duration: 180,
+        blackboardAnswers: state.blackboardAnswers
+      });
+      startGameClient();
+    });
+
+    function startGameClient() {
+      state.mode = 'playing';
+      state.isSleepingInput = false;
+      state.yawOffset = 0;
+      state.pitchOffset = 0;
+      elLobbyOverlay.classList.add('hidden');
+      elResultOverlay.classList.add('hidden');
+      state.notebook = Array(52).fill(null);
+      state.selectedNoteIndex = 0;
+      state.autoFollowNote = true;
+      state.lessonStarted = false;
+      document.getElementById('notebook-hud').classList.add('hidden');
+      document.getElementById('notebook-sheet').classList.add('hidden');
+      document.getElementById('interrogation-overlay').classList.add('hidden');
+      document.getElementById('greeting-banner').classList.add('hidden');
+      state.interrogation.active = false;
+      renderNotebookUI();
+      elGameHudBottom.classList.add('hidden');
+      elBtnBackLobby.classList.remove('hidden');
+      clearBloodEffects();
+      document.getElementById('blood-flash').style.opacity = '0';
+      rebuildStudentMeshes();
+      pushEventFeed('先生が教室に入室してくる…！', 'info');
+    }
+
+    function openInterrogationModal() {
+      if (state.interrogation.active) return;
+      state.mode = 'interrogation';
+      state.isSleepingInput = false;
+      const me = state.students.find(s => s.id === state.myId);
+      if (me) me.isSleeping = false;
+      document.getElementById('sleep-vignette').style.opacity = '0';
+      document.getElementById('danger-vignette').style.opacity = '0.35';
+
+      const q4Word = Math.random() < 0.5 ? 'はい' : 'いいえ';
+      const q4Ans = q4Word === 'はい' ? 'いいえ' : 'はい';
+      state.interrogation = {
+        active: true,
+        qIndex: 0,
+        timeLeft: 7.0,
+        questions: [
+          { text: '寝てたな？', ans: 'いいえ' },
+          { text: '本当か？', ans: 'はい' },
+          { text: 'いや、寝てたね', ans: 'いいえ' },
+          { text: `寝ていたなら「${q4Word}」と言え`, ans: q4Ans },
+          { text: '寝てないんだな？', ans: 'はい' }
+        ],
+        leftVal: 'はい',
+        rightVal: 'いいえ'
+      };
+      sound.playAlert();
+      renderInterrogationQuestion();
+      document.getElementById('interrogation-overlay').classList.remove('hidden');
+    }
+
+    function renderInterrogationQuestion() {
+      const intr = state.interrogation;
+      const q = intr.questions[intr.qIndex];
+      if (!q) return;
+      document.getElementById('interr-progress').textContent = `質問 ${intr.qIndex + 1} / 5`;
+      document.getElementById('interr-question').textContent = q.text;
+      // Randomize button positions on every single question
+      if (Math.random() < 0.5) {
+        intr.leftVal = 'はい';
+        intr.rightVal = 'いいえ';
+      } else {
+        intr.leftVal = 'いいえ';
+        intr.rightVal = 'はい';
+      }
+      document.getElementById('btn-interr-left').textContent = intr.leftVal;
+      document.getElementById('btn-interr-right').textContent = intr.rightVal;
+    }
+
+    function failInterrogation(reasonText) {
+      const intr = state.interrogation;
+      if (!intr.active) return;
+      intr.active = false;
+      document.getElementById('interrogation-overlay').classList.add('hidden');
+      document.getElementById('blood-flash').style.opacity = '1';
+      const me = state.students.find(s => s.id === state.myId);
+      if (me) {
+        me.alive = false;
+        me.isSleeping = false;
+      }
+      if (!state.isHost) {
+        broadcastMessage({ type: 'interrogation_done', id: state.myId, passed: false });
+      }
+      sound.playKill();
+      state.shakeIntensity = 0.5;
+      setTimeout(() => {
+        endGame(false, `先生「${reasonText}」— 先生に殺されてしまった…`);
+      }, 450);
+    }
+
+    function answerInterrogation(choice) {
+      const intr = state.interrogation;
+      if (!intr.active) return;
+      const q = intr.questions[intr.qIndex];
+      if (choice !== q.ans) {
+        failInterrogation('やっぱり寝てたじゃないか');
+        return;
+      }
+      sound.playTone(720, 0.06, 'sine', 0.1);
+      intr.qIndex++;
+      if (intr.qIndex >= intr.questions.length) {
+        // Passed all 5 questions within 5s!
+        intr.active = false;
+        document.getElementById('interrogation-overlay').classList.add('hidden');
+        document.getElementById('danger-vignette').style.opacity = '0';
+        state.mode = 'playing';
+        if (state.isHost) {
+          state.teacher.state = 'returning';
+          broadcastMessage({ type: 'resume_from_interrogation' });
+        } else {
+          broadcastMessage({ type: 'interrogation_done', id: state.myId, passed: true });
+        }
+        sound.playRelief();
+        pushEventFeed('ギリギリ先生を誤魔化して生還した！', 'info');
+      } else {
+        renderInterrogationQuestion();
+      }
+    }
+
+    document.getElementById('btn-interr-left').addEventListener('click', () => {
+      answerInterrogation(state.interrogation.leftVal);
+    });
+    document.getElementById('btn-interr-right').addEventListener('click', () => {
+      answerInterrogation(state.interrogation.rightVal);
+    });
+
+    function enterCheckingMode() {
+      if (state.mode === 'checking' || state.mode === 'ended') return;
+      state.mode = 'checking';
+      state.isSleepingInput = false;
+      elGameHudBottom.classList.add('hidden');
+      document.getElementById('notebook-hud').classList.add('hidden');
+      document.getElementById('sleep-vignette').style.opacity = '0';
+      document.getElementById('danger-vignette').style.opacity = '0';
+      sound.playChime();
+      pushEventFeed('授業終了！先生が全員のノートを確認しています…', 'info');
+    }
+
+    function endGame(victory, reason) {
+      if (state.mode === 'ended') return;
+      state.mode = 'ended';
+      state.isSleepingInput = false;
+      elGameHudBottom.classList.add('hidden');
+      document.getElementById('notebook-hud').classList.add('hidden');
+      document.getElementById('sleep-vignette').style.opacity = '0';
+      document.getElementById('danger-vignette').style.opacity = '0';
+
+      const iconWrap = document.getElementById('result-icon-wrap');
+      const title = document.getElementById('result-title');
+      if (victory) {
+        iconWrap.className = 'w-9 h-9 mx-auto rounded-xl flex items-center justify-center mb-1.5 bg-emerald-500/20 text-emerald-400 border border-emerald-500/40';
+        iconWrap.innerHTML = '<i data-lucide="trophy" class="w-5 h-5"></i>';
+        title.textContent = '授業生還！（クリア）';
+        sound.playChime();
+      } else {
+        iconWrap.className = 'w-9 h-9 mx-auto rounded-xl flex items-center justify-center mb-1.5 bg-rose-500/20 text-rose-400 border border-rose-500/40';
+        iconWrap.innerHTML = '<i data-lucide="skull" class="w-5 h-5"></i>';
+        title.textContent = 'ゲームオーバー';
+        sound.playKill();
+      }
+      document.getElementById('result-desc').textContent = reason;
+      document.getElementById('result-survival-time').textContent = `${Math.floor(state.elapsed)}秒`;
+      const aliveCount = state.students.filter(s => s.alive).length;
+      document.getElementById('result-survivors').textContent = `${aliveCount} / ${state.students.length}人`;
+
+      // Final Notebook Check & Points
+      let correctCount = 0;
+      const resGrid = document.getElementById('result-notebook-grid');
+      resGrid.innerHTML = '';
+      ALPHABET.forEach((ch, idx) => {
+        const ans = state.blackboardAnswers[idx];
+        const memo = state.notebook[idx];
+        const ok = memo !== null && memo === ans;
+        if (ok) correctCount++;
+        const cell = document.createElement('div');
+        cell.className = `px-1.5 py-1 rounded-lg border text-center ${
+          ok
+            ? 'bg-emerald-950/80 border-emerald-500/60 text-emerald-300'
+            : (memo !== null ? 'bg-rose-950/80 border-rose-500/60 text-rose-300' : 'bg-slate-800/80 border-slate-700 text-slate-400')
+        }`;
+        cell.textContent = ok ? `${ch}=${memo}` : `${ch}:${memo ?? '-'}(${ans ?? '?'})`;
+        resGrid.appendChild(cell);
+      });
+
+      const pct = Math.round((correctCount / 52) * 100);
+      document.getElementById('result-note-accuracy').textContent = `${pct}% (${correctCount}/52)`;
+      let earned = 0;
+      if (victory) {
+        earned = correctCount * 100 + (correctCount === 52 ? 800 : 0);
+        state.totalPoints = (state.totalPoints || 0) + earned;
+        try { localStorage.setItem('sleep_class_3d_points', String(state.totalPoints)); } catch (e) {}
+        document.getElementById('result-points').textContent = `+${earned} pt (計 ${state.totalPoints} pt)`;
+      } else {
+        earned = 0;
+        document.getElementById('result-points').textContent = `0 pt (計 ${state.totalPoints || 0} pt)`;
+      }
+
+      elResultOverlay.classList.remove('hidden');
+      if (typeof lucide !== 'undefined') lucide.createIcons();
+    }
+
+    function returnToWaitingRoom() {
+      elResultOverlay.classList.add('hidden');
+      document.getElementById('interrogation-overlay').classList.add('hidden');
+      document.getElementById('greeting-banner').classList.add('hidden');
+      state.interrogation.active = false;
+      elGameHudBottom.classList.add('hidden');
+      document.getElementById('notebook-hud').classList.add('hidden');
+      elBtnBackLobby.classList.add('hidden');
+      clearBloodEffects();
+      document.getElementById('blood-flash').style.opacity = '0';
+      elLobbyOverlay.classList.remove('hidden');
+      enterWaitingRoom();
+    }
+
+    document.getElementById('btn-retry-lobby').addEventListener('click', returnToWaitingRoom);
+    document.getElementById('btn-back-lobby').addEventListener('click', returnToWaitingRoom);
+
+    document.getElementById('btn-gore-toggle').addEventListener('click', () => {
+      sound.init(); sound.playClick();
+      state.goreEnabled = !state.goreEnabled;
+      const lbl = document.getElementById('gore-toggle-label');
+      const btn = document.getElementById('btn-gore-toggle');
+      lbl.textContent = state.goreEnabled ? '流血表現: ON' : '流血表現: OFF';
+      btn.classList.toggle('text-rose-300', state.goreEnabled);
+      btn.classList.toggle('text-slate-400', !state.goreEnabled);
+    });
+
+    document.getElementById('btn-mute').addEventListener('click', () => {
+      sound.init();
+      const muted = sound.toggleMute();
+      document.getElementById('icon-sound-on').classList.toggle('hidden', muted);
+      document.getElementById('icon-sound-off').classList.toggle('hidden', !muted);
+    });
+
+    // =========================================================================
+    // Player Controls (Sleep Hold + Camera Look)
+    // =========================================================================
+    const btnSleep = document.getElementById('btn-sleep-hold');
+    function setSleepInput(val) {
+      if (state.mode !== 'playing' || !state.lessonStarted) return;
+      const me = state.students.find(s => s.id === state.myId);
+      if (!me || !me.alive || me.isDeepSleep) return;
+      if (state.isSleepingInput !== val) {
+        state.isSleepingInput = val;
+        if (val) sound.playSleepStart();
+        else sound.playWakeUp();
+        if (state.isHost) {
+          me.isSleeping = val;
+        } else {
+          broadcastMessage({ type: 'player_input', id: state.myId, isSleeping: val });
+        }
+      }
+    }
+
+    btnSleep.addEventListener('pointerdown', e => { e.preventDefault(); sound.init(); setSleepInput(true); });
+    window.addEventListener('pointerup', () => setSleepInput(false));
+    window.addEventListener('pointercancel', () => setSleepInput(false));
+
+    function renderNotebookUI() {
+      const idx = state.selectedNoteIndex;
+      const ch = ALPHABET[idx] || 'a';
+      const val = state.notebook[idx];
+      document.getElementById('note-target-display').textContent = `${ch} = ${val ?? '?'}`;
+
+      document.querySelectorAll('.note-val-btn').forEach(btn => {
+        const bVal = parseInt(btn.getAttribute('data-note-val'), 10);
+        const active = val === bVal;
+        btn.classList.toggle('bg-sky-500', active);
+        btn.classList.toggle('text-white', active);
+        btn.classList.toggle('bg-white', !active);
+      });
+
+      const filled = state.notebook.filter(v => v !== null).length;
+      document.getElementById('notebook-filled-count').textContent = `${filled} / 52`;
+
+      const grid = document.getElementById('notebook-grid');
+      grid.innerHTML = '';
+      ALPHABET.forEach((letter, i) => {
+        const v = state.notebook[i];
+        const b = document.createElement('button');
+        const isCur = i === idx;
+        b.className = `py-1 rounded-lg border text-center transition ${
+          isCur ? 'border-sky-500 bg-sky-100 text-sky-900' : (v !== null ? 'border-amber-300 bg-white text-slate-900' : 'border-amber-200 bg-amber-100/60 text-slate-500')
+        }`;
+        b.textContent = `${letter}:${v ?? '-'}`;
+        b.addEventListener('click', () => {
+          state.selectedNoteIndex = i;
+          state.autoFollowNote = false;
+          renderNotebookUI();
+        });
+        grid.appendChild(b);
+      });
+    }
+
+    function writeNoteValue(val) {
+      if (state.mode !== 'playing' || !state.lessonStarted) return;
+      const me = state.students.find(s => s.id === state.myId);
+      if (!me || !me.alive || me.isSleeping || me.isDeepSleep) return;
+      sound.init();
+      sound.playPencilWrite();
+      state.notebook[state.selectedNoteIndex] = val;
+      renderNotebookUI();
+    }
+
+    document.getElementById('btn-note-prev').addEventListener('click', () => {
+      sound.init(); sound.playPageFlip();
+      state.selectedNoteIndex = (state.selectedNoteIndex + 51) % 52;
+      state.autoFollowNote = false;
+      renderNotebookUI();
+    });
+    document.getElementById('btn-note-next').addEventListener('click', () => {
+      sound.init(); sound.playPageFlip();
+      state.selectedNoteIndex = (state.selectedNoteIndex + 1) % 52;
+      state.autoFollowNote = false;
+      renderNotebookUI();
+    });
+    document.getElementById('btn-toggle-notebook').addEventListener('click', () => {
+      sound.init(); sound.playPageFlip();
+      document.getElementById('notebook-sheet').classList.toggle('hidden');
+    });
+    document.querySelectorAll('.note-val-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const v = parseInt(btn.getAttribute('data-note-val'), 10);
+        writeNoteValue(v);
+      });
+    });
+
+    window.addEventListener('keydown', e => {
+      if (state.mode !== 'playing') return;
+      if (e.code === 'Space') {
+        e.preventDefault();
+        sound.init();
+        setSleepInput(true);
+      } else if (e.key >= '1' && e.key <= '4') {
+        writeNoteValue(parseInt(e.key, 10));
+      }
+    });
+    window.addEventListener('keyup', e => {
+      if (e.code === 'Space') setSleepInput(false);
+    });
+
+    // Mouse / Touch drag to look around
+    let isDragging = false;
+    let lastPtrX = 0, lastPtrY = 0;
+    canvas.addEventListener('pointerdown', e => {
+      isDragging = true;
+      lastPtrX = e.clientX;
+      lastPtrY = e.clientY;
+    });
+    window.addEventListener('pointermove', e => {
+      if (!isDragging || (state.mode !== 'playing' && state.mode !== 'checking')) return;
+      const dx = e.clientX - lastPtrX;
+      const dy = e.clientY - lastPtrY;
+      lastPtrX = e.clientX;
+      lastPtrY = e.clientY;
+      state.yawOffset += dx * 0.006;
+      state.pitchOffset = Math.max(-0.95, Math.min(0.85, state.pitchOffset - dy * 0.005));
+    });
+    window.addEventListener('pointerup', () => { isDragging = false; });
+
+    // =========================================================================
+    // Host Simulation Logic
+    // =========================================================================
+    let netSyncAccum = 0;
+    function updateHostSimulation(dt) {
+      const t = state.teacher;
+      const diffMult = state.difficulty === 'hard' ? 1.65 : (state.difficulty === 'easy' ? 0.92 : 1.28);
+
+      // Interrogation approach & pause
+      if (state.mode === 'interrogation') {
+        if (t.state === 'approaching_interrogate') {
+          const target = state.students.find(s => s.id === t.targetStudentId);
+          if (!target) {
+            state.mode = 'playing';
+            t.state = 'returning';
+            return;
+          }
+          const seat = SEAT_POSITIONS[target.seatIndex];
+          const tx = seat.x;
+          const tz = seat.z - 0.65;
+          const dx = tx - t.x;
+          const dz = tz - t.z;
+          const dist = Math.hypot(dx, dz);
+          if (dist > 0.3) {
+            t.rotY = lerpAngle(t.rotY, Math.atan2(dx, dz), dt * 9);
+            const speed = 5.4;
+            t.x += (dx / dist) * speed * dt;
+            t.z += (dz / dist) * speed * dt;
+            t.stepTimer -= dt;
+            if (t.stepTimer <= 0) {
+              t.stepTimer = 0.22;
+              sound.playStep();
+            }
+          } else {
+            t.rotY = 0;
+            t.state = 'interrogating';
+            if (target.id === state.myId) {
+              openInterrogationModal();
+            } else {
+              broadcastMessage({ type: 'open_interrogation_modal', targetId: target.id });
+            }
+          }
+          netSyncAccum += dt;
+          if (netSyncAccum >= 0.066) {
+            netSyncAccum = 0;
+            broadcastMessage({ type: 'game_tick', timeLeft: state.timeLeft, elapsed: state.elapsed, currentLetterIndex: state.currentLetterIndex, teacher: state.teacher, students: state.students });
+          }
+        }
+        return;
+      }
+
+      // Entrance animation before class timer starts
+      if (t.state === 'entering') {
+        const dx = 0 - t.x;
+        const dz = -5.8 - t.z;
+        const dist = Math.hypot(dx, dz);
+        t.doorOpen = t.x > 4.2 ? 1 : 0;
+        if (dist > 0.25) {
+          t.rotY = lerpAngle(t.rotY, Math.atan2(dx, dz), dt * 8);
+          const speed = 3.4;
+          t.x += (dx / dist) * speed * dt;
+          t.z += (dz / dist) * speed * dt;
+          t.stepTimer -= dt;
+          if (t.stepTimer <= 0) {
+            t.stepTimer = 0.28;
+            sound.playStep();
+          }
+        } else {
+          t.x = 0;
+          t.z = -5.8;
+          t.doorOpen = 0;
+          t.state = 'greeting';
+          t.greetingTimer = 0;
+        }
+        netSyncAccum += dt;
+        if (netSyncAccum >= 0.066) {
+          netSyncAccum = 0;
+          broadcastMessage({ type: 'game_tick', timeLeft: state.timeLeft, elapsed: state.elapsed, currentLetterIndex: state.currentLetterIndex, teacher: state.teacher, students: state.students });
+        }
+        return;
+      }
+
+      // Greeting phase (起立・礼・着席)
+      if (t.state === 'greeting') {
+        t.rotY = lerpAngle(t.rotY, 0, dt * 8);
+        t.greetingTimer += dt;
+        if (t.greetingTimer >= 3.6) {
+          t.state = 'writing';
+          t.stateTimer = 2.2;
+        }
+        netSyncAccum += dt;
+        if (netSyncAccum >= 0.066) {
+          netSyncAccum = 0;
+          broadcastMessage({ type: 'game_tick', timeLeft: state.timeLeft, elapsed: state.elapsed, currentLetterIndex: state.currentLetterIndex, teacher: state.teacher, students: state.students });
+        }
+        return;
+      }
+
+      // Note-checking tour after 3 minutes end
+      if (t.state === 'checking_notes') {
+        if (t.checkIndex >= t.checkQueue.length) {
+          const me = state.students.find(s => s.id === state.myId);
+          const victory = me ? me.alive : true;
+          broadcastMessage({ type: 'game_end', victory, reason: '全員のノート確認が完了！授業を生き残った！' });
+          endGame(victory, '全員のノート確認が完了！授業を生き残った！');
+          return;
+        }
+        const targetSeatIdx = t.checkQueue[t.checkIndex];
+        const seat = SEAT_POSITIONS[targetSeatIdx] || SEAT_POSITIONS[0];
+        const tx = seat.x;
+        const tz = seat.z - 0.55;
+        const dx = tx - t.x;
+        const dz = tz - t.z;
+        const dist = Math.hypot(dx, dz);
+        if (dist > 0.3) {
+          t.rotY = lerpAngle(t.rotY, Math.atan2(dx, dz), dt * 9);
+          const speed = 6.2;
+          t.x += (dx / dist) * speed * dt;
+          t.z += (dz / dist) * speed * dt;
+          t.stepTimer -= dt;
+          if (t.stepTimer <= 0) {
+            t.stepTimer = 0.22;
+            sound.playStep();
+          }
+        } else {
+          t.rotY = lerpAngle(t.rotY, 0, dt * 8);
+          if (t.checkPause <= 0) {
+            t.checkPause = 0.55;
+            sound.playTone(760, 0.07, 'sine', 0.08);
+          } else {
+            t.checkPause -= dt;
+            if (t.checkPause <= 0) {
+              t.checkIndex++;
+            }
+          }
+        }
+        netSyncAccum += dt;
+        if (netSyncAccum >= 0.066) {
+          netSyncAccum = 0;
+          broadcastMessage({ type: 'game_tick', timeLeft: state.timeLeft, elapsed: state.elapsed, currentLetterIndex: state.currentLetterIndex, teacher: state.teacher, students: state.students });
+        }
+        return;
+      }
+
+      state.elapsed += dt;
+      state.timeLeft = Math.max(0, state.timeLeft - dt);
+      state.currentLetterIndex = Math.min(51, Math.floor(state.elapsed / (174 / 52)));
+
+      if (state.timeLeft <= 0) {
+        t.state = 'checking_notes';
+        t.checkQueue = state.students.filter(s => s.alive).map(s => s.seatIndex);
+        t.checkIndex = 0;
+        t.checkPause = 0;
+        state.students.forEach(s => { s.isSleeping = false; });
+        broadcastMessage({ type: 'start_checking' });
+        enterCheckingMode();
+        return;
+      }
+
+      // Update Students (Drowsiness & NPC AI)
+      state.students.forEach(st => {
+        if (!st.alive) return;
+
+        // NPC AI decision (fast reaction & smart angle awareness)
+        if (st.isNpc && !st.isDeepSleep) {
+          st.aiTimer -= dt;
+          if (st.aiTimer <= 0) {
+            st.aiTimer = 0.14 + Math.random() * 0.22;
+            const t = state.teacher;
+            const seat = SEAT_POSITIONS[st.seatIndex];
+            const dx = seat.x - t.x;
+            const dz = (seat.z + 0.1) - t.z;
+            const dist = Math.hypot(dx, dz) || 1;
+            const dot = (dx / dist) * Math.sin(t.rotY) + (dz / dist) * Math.cos(t.rotY);
+            const inDangerCone = t.state !== 'writing' && dot > Math.cos(0.62);
+            const feintNear = (t.state === 'feint' || t.state === 'chasing') && dist < 2.6;
+
+            if (inDangerCone || feintNear) {
+              // Wake up fast when teacher looks nearby (tiny chance of slipping up)
+              st.isSleeping = st.drowsiness > 94 && Math.random() < 0.25;
+            } else if (t.state === 'writing') {
+              // Safe window: sleep aggressively to recover drowsiness
+              if (st.drowsiness > 24) st.isSleeping = true;
+              else if (st.drowsiness < 8) st.isSleeping = false;
+            } else {
+              // Teacher looking elsewhere: sneak quick naps only if needed
+              if (st.drowsiness > 68) st.isSleeping = true;
+              else if (st.drowsiness < 35) st.isSleeping = false;
+            }
+          }
+        }
+
+        // Drowsiness gauge update (slower recovery, scales with difficulty)
+        const sleepRecoveryRate = state.difficulty === 'hard' ? 11 : (state.difficulty === 'easy' ? 26 : 18);
+        if (st.isDeepSleep) {
+          st.isSleeping = true;
+        } else if (st.isSleeping) {
+          st.drowsiness = Math.max(0, st.drowsiness - sleepRecoveryRate * dt);
+        } else {
+          st.drowsiness = Math.min(100, st.drowsiness + 4.0 * diffMult * dt);
+          if (st.drowsiness >= 100) {
+            st.isDeepSleep = true;
+            st.isSleeping = true;
+            const msg = `${st.name} が限界を迎えて爆睡してしまった！(Zzz...)`;
+            pushEventFeed(msg, 'detect');
+            broadcastMessage({ type: 'event_log', text: msg, kind: 'detect' });
+          }
+        }
+      });
+
+      // Update Teacher AI
+      if (t.state === 'writing') {
+        // Face blackboard (rotY = Math.PI)
+        t.rotY = lerpAngle(t.rotY, Math.PI, dt * 6);
+        t.x = Math.sin(state.elapsed * 0.7) * 1.8;
+        t.z = -5.8;
+        t.stateTimer -= dt;
+        if (t.stateTimer <= 0) {
+          t.state = 'scanning';
+          t.stateTimer = (3.2 + Math.random() * 2.5) / diffMult;
+          t.scanDir = Math.random() < 0.5 ? 1 : -1;
+        }
+      } else if (t.state === 'scanning') {
+        // Turn towards class and sweep eyes
+        const targetAngle = Math.sin(state.elapsed * 1.35 * diffMult) * 0.72;
+        t.rotY = lerpAngle(t.rotY, targetAngle, dt * 4.5);
+        t.stateTimer -= dt;
+
+        // Check eye sensor against sleeping students (with 0.2s wake-up grace)
+        const sensorRes = processSensorGrace(dt);
+        if (sensorRes && sensorRes.action === 'chase') {
+          t.state = 'chasing';
+          t.targetStudentId = sensorRes.student.id;
+          sound.playAlert();
+        } else if (sensorRes && sensorRes.action === 'interrogate') {
+          t.state = 'approaching_interrogate';
+          t.targetStudentId = sensorRes.student.id;
+          state.mode = 'interrogation';
+          state.isSleepingInput = false;
+          document.getElementById('sleep-vignette').style.opacity = '0';
+          sound.playAlert();
+          broadcastMessage({ type: 'start_interrogation', targetId: sensorRes.student.id });
+          return;
+        } else if (t.stateTimer <= 0) {
+          const aliveStudents = state.students.filter(s => s.alive);
+          if (aliveStudents.length > 0 && Math.random() < 0.62) {
+            const pick = aliveStudents[Math.floor(Math.random() * aliveStudents.length)];
+            t.state = 'feint';
+            t.feintSeatIndex = pick.seatIndex;
+            t.feintPauseTimer = 0.9 + Math.random() * 0.7;
+          } else {
+            t.state = 'writing';
+            t.stateTimer = (1.5 + Math.random() * 2.0) / diffMult;
+          }
+        }
+      } else if (t.state === 'feint') {
+        const sensorRes = processSensorGrace(dt);
+        if (sensorRes && sensorRes.action === 'chase') {
+          t.state = 'chasing';
+          t.targetStudentId = sensorRes.student.id;
+          sound.playAlert();
+        } else if (sensorRes && sensorRes.action === 'interrogate') {
+          t.state = 'approaching_interrogate';
+          t.targetStudentId = sensorRes.student.id;
+          state.mode = 'interrogation';
+          state.isSleepingInput = false;
+          document.getElementById('sleep-vignette').style.opacity = '0';
+          sound.playAlert();
+          broadcastMessage({ type: 'start_interrogation', targetId: sensorRes.student.id });
+          return;
+        } else {
+          const seat = SEAT_POSITIONS[t.feintSeatIndex] || SEAT_POSITIONS[0];
+          const tx = seat.x;
+          const tz = seat.z - 0.62;
+          const dx = tx - t.x;
+          const dz = tz - t.z;
+          const dist = Math.hypot(dx, dz);
+          if (dist > 0.35) {
+            t.rotY = lerpAngle(t.rotY, Math.atan2(dx, dz), dt * 7);
+            const speed = 2.7 * diffMult;
+            t.x += (dx / dist) * speed * dt;
+            t.z += (dz / dist) * speed * dt;
+            t.stepTimer -= dt;
+            if (t.stepTimer <= 0) {
+              t.stepTimer = 0.34;
+              sound.playStep();
+            }
+          } else {
+            // Stare at the desk briefly
+            t.rotY = lerpAngle(t.rotY, 0, dt * 6);
+            t.feintPauseTimer -= dt;
+            const occupant = state.students.find(s => s.alive && s.seatIndex === t.feintSeatIndex);
+            if (occupant && occupant.isSleeping) {
+              t.state = 'chasing';
+              t.targetStudentId = occupant.id;
+              sound.playAlert();
+            } else if (t.feintPauseTimer <= 0) {
+              t.state = 'returning';
+            }
+          }
+        }
+      } else if (t.state === 'returning') {
+        const sensorRes = processSensorGrace(dt);
+        if (sensorRes && sensorRes.action === 'chase') {
+          t.state = 'chasing';
+          t.targetStudentId = sensorRes.student.id;
+          sound.playAlert();
+        } else if (sensorRes && sensorRes.action === 'interrogate') {
+          t.state = 'approaching_interrogate';
+          t.targetStudentId = sensorRes.student.id;
+          state.mode = 'interrogation';
+          state.isSleepingInput = false;
+          document.getElementById('sleep-vignette').style.opacity = '0';
+          sound.playAlert();
+          broadcastMessage({ type: 'start_interrogation', targetId: sensorRes.student.id });
+          return;
+        } else {
+          const dx = 0 - t.x;
+          const dz = -5.8 - t.z;
+          const dist = Math.hypot(dx, dz);
+          if (dist > 0.35) {
+            t.rotY = lerpAngle(t.rotY, Math.atan2(dx, dz), dt * 6);
+            const speed = 2.6 * diffMult;
+            t.x += (dx / dist) * speed * dt;
+            t.z += (dz / dist) * speed * dt;
+            t.stepTimer -= dt;
+            if (t.stepTimer <= 0) {
+              t.stepTimer = 0.35;
+              sound.playStep();
+            }
+          } else {
+            t.state = 'writing';
+            t.stateTimer = (1.5 + Math.random() * 2.0) / diffMult;
+          }
+        }
+      } else if (t.state === 'chasing') {
+        const target = state.students.find(s => s.id === t.targetStudentId);
+        if (!target || !target.alive) {
+          t.state = 'writing';
+          t.stateTimer = 2.5;
+        } else {
+          const seat = SEAT_POSITIONS[target.seatIndex];
+          const tx = seat.x;
+          const tz = seat.z - 0.55;
+          const dx = tx - t.x;
+          const dz = tz - t.z;
+          const dist = Math.hypot(dx, dz);
+          t.rotY = lerpAngle(t.rotY, Math.atan2(dx, dz), dt * 8);
+
+          const speed = 4.3 * diffMult;
+          if (dist > 0.35) {
+            t.x += (dx / dist) * speed * dt;
+            t.z += (dz / dist) * speed * dt;
+            t.stepTimer -= dt;
+            if (t.stepTimer <= 0) {
+              t.stepTimer = 0.28;
+              sound.playStep();
+            }
+          } else {
+            // Reached student -> Kill!
+            t.state = 'killing';
+            t.killTimer = 1.1;
+            target.alive = false;
+            target.isSleeping = false;
+            const msg = `${target.name} は先生に殺された…！`;
+            pushEventFeed(msg, 'kill');
+            broadcastMessage({ type: 'event_log', text: msg, kind: 'kill' });
+            sound.playKill();
+            state.shakeIntensity = 0.45;
+
+            if (target.id === state.myId) {
+              document.getElementById('blood-flash').style.opacity = '1';
+              setTimeout(() => {
+                endGame(false, target.isDeepSleep
+                  ? '眠気が100%に達して爆睡し、先生に殺されてしまった…'
+                  : (target.interrogationCount >= 3
+                    ? '3度目の言い訳は通用せず、先生に殺されてしまった…'
+                    : '先生の視線センサーに寝姿を見つかり、殺されてしまった…'));
+              }, 700);
+            }
+          }
+        }
+      } else if (t.state === 'killing') {
+        t.killTimer -= dt;
+        if (t.killTimer <= 0) {
+          t.state = 'returning';
+          t.targetStudentId = null;
+        }
+      }
+
+      // Sync to guests ~15Hz
+      netSyncAccum += dt;
+      if (netSyncAccum >= 0.066) {
+        netSyncAccum = 0;
+        broadcastMessage({
+          type: 'game_tick',
+          timeLeft: state.timeLeft,
+          elapsed: state.elapsed,
+          currentLetterIndex: state.currentLetterIndex,
+          teacher: state.teacher,
+          students: state.students
+        });
+      }
+    }
+
+    function isStudentInTeacherSensor(st) {
+      const t = state.teacher;
+      const forwardX = Math.sin(t.rotY);
+      const forwardZ = Math.cos(t.rotY);
+      const maxRange = 14.0;
+      const cosHalfAngle = Math.cos(0.42);
+      const seat = SEAT_POSITIONS[st.seatIndex];
+      const dx = seat.x - t.x;
+      const dz = (seat.z + 0.1) - t.z;
+      const dist = Math.hypot(dx, dz);
+      if (dist > maxRange || dist < 0.2) return false;
+      const dot = (dx / dist) * forwardX + (dz / dist) * forwardZ;
+      return dot >= cosHalfAngle;
+    }
+
+    function processSensorGrace(dt) {
+      for (const st of state.students) {
+        if (!st.alive) { st.seenTimer = 0; continue; }
+        const inSensor = isStudentInTeacherSensor(st);
+        if (inSensor && st.isSleeping) {
+          if (st.isDeepSleep) {
+            st.seenTimer = 0;
+            return { action: 'chase', student: st };
+          }
+          st.seenTimer = (st.seenTimer || 0) + dt;
+          if (st.seenTimer > 0.2) {
+            st.seenTimer = 0;
+            return { action: 'chase', student: st };
+          }
+        } else {
+          if (st.seenTimer > 0 && st.seenTimer <= 0.2 && !st.isSleeping && !st.isNpc) {
+            st.seenTimer = 0;
+            st.interrogationCount = (st.interrogationCount || 0) + 1;
+            if (st.interrogationCount >= 3) {
+              return { action: 'chase', student: st };
+            }
+            return { action: 'interrogate', student: st };
+          }
+          st.seenTimer = 0;
+        }
+      }
+      return null;
+    }
+
+    function checkTeacherSensor() {
+      const t = state.teacher;
+      const forwardX = Math.sin(t.rotY);
+      const forwardZ = Math.cos(t.rotY);
+      const maxRange = 14.0;
+      const cosHalfAngle = Math.cos(0.42); // ~24 deg half-cone
+
+      for (const st of state.students) {
+        if (!st.alive || !st.isSleeping) continue;
+        const seat = SEAT_POSITIONS[st.seatIndex];
+        const dx = seat.x - t.x;
+        const dz = (seat.z + 0.1) - t.z;
+        const dist = Math.hypot(dx, dz);
+        if (dist > maxRange || dist < 0.2) continue;
+        const dot = (dx / dist) * forwardX + (dz / dist) * forwardZ;
+        if (dot >= cosHalfAngle) {
+          return st;
+        }
+      }
+      return null;
+    }
+
+    function lerpAngle(a, b, t) {
+      let diff = b - a;
+      while (diff < -Math.PI) diff += Math.PI * 2;
+      while (diff > Math.PI) diff -= Math.PI * 2;
+      return a + diff * Math.min(1, t);
+    }
+
+    // =========================================================================
+    // Render & HUD Update Loop
+    // =========================================================================
+    let lastTime = performance.now();
+    let animFrameId = null;
+
+    function updateHUD() {
+      const t = state.teacher;
+      const me = state.students.find(s => s.id === state.myId);
+      if (me) {
+        const pct = Math.round(me.drowsiness);
+        document.getElementById('drowsiness-bar').style.width = `${pct}%`;
+
+        const vigSleep = document.getElementById('sleep-vignette');
+        const vigDanger = document.getElementById('danger-vignette');
+
+        if (me.isDeepSleep || me.isSleeping) {
+          vigSleep.style.opacity = '1';
+        } else {
+          vigSleep.style.opacity = '0';
+        }
+
+        const mySeat = SEAT_POSITIONS[me.seatIndex];
+        const distToMe = mySeat ? Math.hypot(mySeat.x - t.x, mySeat.z - t.z) : 99;
+        const nearMe = (t.state === 'chasing' || t.state === 'feint') && distToMe < 3.2;
+        vigDanger.style.opacity = nearMe ? '0.65' : (t.state === 'scanning' && me.isSleeping ? '0.4' : '0');
+
+        if (me.isSleeping && state.mode === 'playing') {
+          sound.snoreTimer -= 0.016;
+          if (sound.snoreTimer <= 0) {
+            sound.snoreTimer = 1.6;
+            sound.playSnore();
+          }
+        }
+      }
+    }
+
+    function animate(now) {
+      animFrameId = requestAnimationFrame(animate);
+      const dt = Math.min(0.05, (now - lastTime) / 1000);
+      lastTime = now;
+
+      if (state.mode === 'interrogation' && state.interrogation.active) {
+        state.interrogation.timeLeft = Math.max(0, state.interrogation.timeLeft - dt);
+        const tl = state.interrogation.timeLeft;
+        const tickBucket = tl <= 3.0 ? Math.ceil(tl * 2) : Math.ceil(tl);
+        if (tickBucket !== lastInterrTick && tl > 0) {
+          lastInterrTick = tickBucket;
+          sound.playTick(tl <= 3.0);
+        }
+        document.getElementById('interr-timer-text').textContent = `${tl.toFixed(1)}秒`;
+        document.getElementById('interr-timer-bar').style.width = `${(tl / 7.0) * 100}%`;
+        if (tl <= 0) {
+          failInterrogation('遅い、寝ぼけてる');
+        }
+      } else {
+        lastInterrTick = 99;
+      }
+
+      if (state.mode === 'playing' || state.mode === 'checking' || state.mode === 'interrogation') {
+        if (state.isHost) {
+          updateHostSimulation(dt);
+        }
+        if (state.mode === 'playing') {
+          const gBanner = document.getElementById('greeting-banner');
+          if (state.teacher.state === 'entering') {
+            gBanner.classList.add('hidden');
+            drawBlackboard('lobby', -1, 0);
+          } else if (state.teacher.state === 'greeting') {
+            gBanner.classList.remove('hidden');
+            const gt = state.teacher.greetingTimer || 0;
+            const step = gt < 1.2 ? 0 : (gt < 2.4 ? 1 : 2);
+            if (step !== lastGreetingStep) {
+              lastGreetingStep = step;
+              sound.playGreetingCue(step);
+            }
+            document.getElementById('greeting-text').textContent = step === 0 ? '起立！' : (step === 1 ? '礼！' : '着席！');
+            drawBlackboard('lobby', -1, 0);
+          } else {
+            lastGreetingStep = -1;
+            gBanner.classList.add('hidden');
+            if (!state.lessonStarted) {
+              state.lessonStarted = true;
+              sound.playChime();
+              document.getElementById('notebook-hud').classList.remove('hidden');
+              elGameHudBottom.classList.remove('hidden');
+              pushEventFeed('授業開始！黒板をメモしつつ居眠りしよう！', 'info');
+            }
+            if (state.autoFollowNote && state.selectedNoteIndex !== state.currentLetterIndex) {
+              state.selectedNoteIndex = state.currentLetterIndex;
+              renderNotebookUI();
+            }
+            drawBlackboard('playing', state.currentLetterIndex, state.blackboardAnswers[state.currentLetterIndex]);
+            updateHUD();
+          }
+        }
+      } else {
+        drawBlackboard('lobby', -1, 0);
+      }
+
+      // Animate sliding classroom door
+      if (window.classroomDoorPanel) {
+        const curDoor = state.teacher.doorOpen ? 1 : 0;
+        if (curDoor !== lastDoorOpenState) {
+          lastDoorOpenState = curDoor;
+          if (state.mode === 'playing') sound.playDoorSlide();
+        }
+        const targetDoorZ = -5.6 + (curDoor ? 1.15 : 0);
+        window.classroomDoorPanel.position.z += (targetDoorZ - window.classroomDoorPanel.position.z) * 0.14;
+      }
+
+      // Animate desk notebooks during note checking tour
+      if (window.deskNotebooks) {
+        const checkingSeat = state.teacher.state === 'checking_notes' && state.teacher.checkPause > 0
+          ? state.teacher.checkQueue[state.teacher.checkIndex]
+          : -1;
+        window.deskNotebooks.forEach((nb, idx) => {
+          const active = idx === checkingSeat;
+          const targetY = active ? 1.05 + Math.sin(now * 0.015) * 0.05 : 0.83;
+          nb.position.y += (targetY - nb.position.y) * 0.25;
+          nb.material.emissive.setHex(active ? 0x10b981 : 0x000000);
+        });
+      }
+
+      // Update Teacher Mesh
+      teacherGroup.position.set(state.teacher.x, 0, state.teacher.z);
+      teacherGroup.rotation.y = state.teacher.rotY;
+
+      sensorCone.visible = false;
+      beamMesh.visible = false;
+      if (state.teacher.state === 'chasing') {
+        sensorMat.color.setHex(0xff0000);
+        sensorMat.opacity = 0.38;
+      } else {
+        sensorMat.color.setHex(0xef4444);
+        sensorMat.opacity = 0.22;
+      }
+
+      // Update Student Meshes
+      state.students.forEach(st => {
+        const m = studentMeshes.get(st.id);
+        if (!m) return;
+        if (!st.alive) {
+          if (m.wasAlive) {
+            m.wasAlive = false;
+            const seat = SEAT_POSITIONS[st.seatIndex];
+            if (seat) spawnBloodSplash(seat.x, 1.15, seat.z + 0.15);
+            if (st.id === state.myId) {
+              document.getElementById('blood-flash').style.opacity = '1';
+            }
+          }
+          m.torso.visible = false;
+          m.headPivot.visible = false;
+          m.zzz.visible = false;
+          m.skull.visible = true;
+        } else {
+          m.wasAlive = true;
+          const isMe = st.id === state.myId;
+          m.torso.visible = !isMe;
+          m.headPivot.visible = !isMe;
+          m.label.visible = !isMe;
+          m.skull.visible = false;
+          // Stand / bow from waist during greeting, or lean forward onto desk when sleeping
+          const isGreeting = state.teacher.state === 'greeting';
+          const gt = state.teacher.greetingTimer || 0;
+          const targetStandY = isGreeting && gt < 2.4 ? 0.35 : 0;
+          m.group.position.y += (targetStandY - m.group.position.y) * 0.2;
+          const targetBodyBow = isGreeting && gt >= 1.2 && gt < 2.4 ? -0.55 : 0;
+          m.upperBody.rotation.x += (targetBodyBow - m.upperBody.rotation.x) * 0.2;
+          const targetHeadPitch = st.isSleeping ? -1.15 : 0;
+          m.headPivot.rotation.x += (targetHeadPitch - m.headPivot.rotation.x) * 0.2;
+          m.zzz.visible = st.isSleeping;
+          if (st.isSleeping) {
+            m.zzz.position.y = 1.5 + Math.sin(now * 0.005) * 0.08;
+          }
+        }
+      });
+
+      // Update Blood Particles
+      for (let i = 0; i < bloodParticles.length; i++) {
+        const p = bloodParticles[i];
+        if (p.stopped) continue;
+        p.vy -= 12.5 * dt;
+        p.mesh.position.x += p.vx * dt;
+        p.mesh.position.y += p.vy * dt;
+        p.mesh.position.z += p.vz * dt;
+        if (p.mesh.position.y <= 0.04) {
+          p.mesh.position.y = 0.04;
+          p.stopped = true;
+        }
+      }
+
+      // Update Camera
+      if (state.mode === 'playing' || state.mode === 'checking' || state.mode === 'interrogation') {
+        const me = state.students.find(s => s.id === state.myId);
+        if (me) {
+          const seat = SEAT_POSITIONS[me.seatIndex];
+          const isGreeting = state.teacher.state === 'greeting';
+          const gt = state.teacher.greetingTimer || 0;
+          const standLift = isGreeting && gt < 2.4 ? 0.38 : 0;
+          const bowDrop = isGreeting && gt >= 1.2 && gt < 2.4 ? 0.18 : 0;
+          const sleepDrop = me.isSleeping ? 0.38 : 0;
+          const shakeX = state.shakeIntensity > 0 ? (Math.random() - 0.5) * state.shakeIntensity : 0;
+          const shakeY = state.shakeIntensity > 0 ? (Math.random() - 0.5) * state.shakeIntensity : 0;
+          state.shakeIntensity = Math.max(0, state.shakeIntensity - dt * 1.4);
+
+          const camY = 1.32 + standLift - bowDrop - sleepDrop;
+          camera.position.set(seat.x + shakeX, camY + shakeY, seat.z + 0.14);
+          const lookX = seat.x + Math.sin(state.yawOffset) * 5;
+          const lookY = camY + Math.sin(state.pitchOffset) * 3 - (me.isSleeping ? 0.9 : (isGreeting && gt >= 1.2 && gt < 2.4 ? 1.5 : 0));
+          const lookZ = seat.z - Math.cos(state.yawOffset) * 5;
+          camera.lookAt(lookX, lookY, lookZ);
+        }
+      } else {
+        // Lobby slow orbit
+        const t = now * 0.00025;
+        camera.position.set(Math.sin(t) * 4.5, 3.2, 6.2);
+        camera.lookAt(0, 1.4, -3.5);
+      }
+
+      renderer.render(scene, camera);
+    }
+
+    function handleResize() {
+      const container = document.getElementById('game-container');
+      const w = container.clientWidth || window.innerWidth;
+      const h = container.clientHeight || window.innerHeight;
+      camera.aspect = w / h;
+      camera.updateProjectionMatrix();
+      renderer.setSize(w, h);
+    }
+
+    window.addEventListener('resize', handleResize);
+    window.onload = () => {
+      try {
+        const savedPts = parseInt(localStorage.getItem('sleep_class_3d_points') || '0', 10);
+        if (!isNaN(savedPts)) state.totalPoints = savedPts;
+      } catch (e) {}
+      handleResize();
+      if (typeof lucide !== 'undefined') lucide.createIcons();
+      if (animFrameId) cancelAnimationFrame(animFrameId);
+      lastTime = performance.now();
+      animFrameId = requestAnimationFrame(animate);
+    };
+  </script>
+</body>
+</html>
